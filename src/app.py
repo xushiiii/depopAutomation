@@ -7,11 +7,20 @@ from src.screens.earnings import EarningsScreen
 
 class App(tk.Tk):
 
-    def __init__(self, *, create_depop_draft, upload_earnings):
+    def __init__(
+        self,
+        *,
+        create_depop_draft,
+        upload_earnings,
+        create_facebook_draft,
+        create_grailed_draft,
+    ):
 
         super().__init__()
         self.create_depop_draft = create_depop_draft
-        self.upload_earnings = upload_earnings 
+        self.upload_earnings = upload_earnings
+        self.create_facebook_draft = create_facebook_draft
+        self.create_grailed_draft = create_grailed_draft 
 
         self.title("Reselling Automation")
         self.geometry("1200x700")
@@ -60,7 +69,18 @@ class App(tk.Tk):
         if hasattr(screen, "on_show"):
             screen.on_show()
     
-def run_app(*, create_depop_draft, upload_earnings):
-    app = App(create_depop_draft = create_depop_draft, upload_earnings = upload_earnings)
+def run_app(
+    *,
+    create_depop_draft,
+    upload_earnings,
+    create_facebook_draft,
+    create_grailed_draft,
+):
+    app = App(
+        create_depop_draft=create_depop_draft,
+        upload_earnings=upload_earnings,
+        create_facebook_draft=create_facebook_draft,
+        create_grailed_draft=create_grailed_draft,
+    )
     app.mainloop()
 

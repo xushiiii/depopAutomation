@@ -3,6 +3,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from selenium import webdriver
 from selenium.common.exceptions import SessionNotCreatedException
@@ -53,6 +54,20 @@ def _edge_debug_port_ready() -> bool:
         return False
 
 
+def _edge_service(edge_driver_path: str) -> Service:
+    """Use msedgedriver from machine_paths (desktop/laptop toggle in the app)."""
+    path = Path(edge_driver_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"msedgedriver not found at:\n  {edge_driver_path}\n"
+            "Update edge_driver_path in src/machine_paths.py for your machine."
+        )
+    try:
+        return Service(str(path), log_output=os.devnull)
+    except TypeError:
+        return Service(str(path), log_path=os.devnull)
+
+
 def _attach_mode_help() -> str:
     return (
         f"Start Edge with remote debugging on port {EDGE_REMOTE_DEBUG_PORT}, "
@@ -63,8 +78,10 @@ def _attach_mode_help() -> str:
     )
 
 
-def _new_edge_driver():
-    if ATTACH_TO_EXISTING_EDGE and not _edge_debug_port_ready():
+def _new_edge_driver(*, attach: bool | None = None):
+    use_attach = ATTACH_TO_EXISTING_EDGE if attach is None else attach
+
+    if use_attach and not _edge_debug_port_ready():
         raise RuntimeError(_attach_mode_help())
 
     edge_options = Options()
@@ -74,7 +91,7 @@ def _new_edge_driver():
 
     paths = get_paths()
 
-    if ATTACH_TO_EXISTING_EDGE:
+    if use_attach:
         edge_options.add_experimental_option(
             "debuggerAddress", f"127.0.0.1:{EDGE_REMOTE_DEBUG_PORT}"
         )
@@ -90,28 +107,31 @@ def _new_edge_driver():
         edge_options.add_argument("--log-level=3")
         edge_options.add_experimental_option("excludeSwitches", ["enable-logging"])
 
-    try:
-        service = Service(paths.edge_driver_path, log_output=os.devnull)
-    except TypeError:
-        service = Service(paths.edge_driver_path, log_path=os.devnull)
+    service = _edge_service(paths.edge_driver_path)
 
     try:
         driver = webdriver.Edge(service=service, options=edge_options)
     except SessionNotCreatedException as exc:
-        if ATTACH_TO_EXISTING_EDGE:
+        if use_attach:
             raise RuntimeError(_attach_mode_help()) from exc
         raise
 
     driver.set_page_load_timeout(60)
     driver.implicitly_wait(10)
-    if not ATTACH_TO_EXISTING_EDGE:
+    if not use_attach:
         driver.maximize_window()
     return driver
 
 
-def get_driver():
-    """Return a live Edge WebDriver, reusing the same browser session when possible."""
+def get_driver(*, attach: bool | None = None):
+    """Return a live Edge WebDriver, reusing the same browser session when possible.
+
+    attach: None uses ATTACH_TO_EXISTING_EDGE; False launches Edge with your profile
+    (no debug port); True attaches to Edge on EDGE_REMOTE_DEBUG_PORT.
+    """
     global _driver
+    use_attach = ATTACH_TO_EXISTING_EDGE if attach is None else attach
+
     if _driver is not None:
         try:
             _driver.window_handles  # stale / crashed session raises
@@ -119,10 +139,10 @@ def get_driver():
         except Exception:
             _driver = None
 
-    if not ATTACH_TO_EXISTING_EDGE:
+    if not use_attach:
         _kill_edge_processes()
 
-    _driver = _new_edge_driver()
+    _driver = _new_edge_driver(attach=use_attach)
     return _driver
 
 

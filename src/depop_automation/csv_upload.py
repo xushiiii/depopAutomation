@@ -107,10 +107,12 @@ AGE_CODE_OVERRIDES = {
 # Subcategory slug overrides (Depop uses non-obvious codes for some).
 SUBCATEGORY_SLUG_OVERRIDES = {
     "T-shirts": "tshirts",
+    "Sweatpants": "joggers-tracksuits",
 }
 
 STYLE_CODE_OVERRIDES = {
     "Y2K": "y2_k",
+    "Utility": "techwear",
 }
 
 LOCATION = "Minneapolis, United States"
@@ -142,6 +144,15 @@ def _sentence_case(text: str) -> str:
     return text[0].upper() + text[1:].lower()
 
 
+def _subcategory_slug(category: str, subcategory: str) -> str:
+    """Depop CSV subcategory code in the category path tuple."""
+    if subcategory.strip().lower() == "other":
+        if category.strip().lower() == "tops":
+            return "other-tops"
+        return "other-bottoms"
+    return SUBCATEGORY_SLUG_OVERRIDES.get(subcategory) or _slugify(subcategory)
+
+
 def _build_category_path(selected_buttons: dict) -> str:
     """
     Build Depop's CSV 'Category' value, e.g.
@@ -162,7 +173,7 @@ def _build_category_path(selected_buttons: dict) -> str:
 
     gender_slug = GENDER_SLUG_MAP.get(gender_form, _slugify(gender_form))
     category_slug = _slugify(category)
-    subcategory_slug = SUBCATEGORY_SLUG_OVERRIDES.get(subcategory) or _slugify(subcategory)
+    subcategory_slug = _subcategory_slug(category, subcategory)
 
     label_path = f"{gender_label} >> {category} >> {subcategory_label}"
     code_path = f"{gender_slug}, {category_slug}, {subcategory_slug}"
@@ -224,62 +235,9 @@ def _format_price(value) -> str:
 
 
 def _build_description(text_input: dict, selected_buttons: dict) -> str:
-    """Same composition as description_writer.write_description, returned as text."""
-    g = lambda k: (text_input.get(k) or "").strip()
-    title = g("Title")
-    body = g("Description")
-    pit2pit = g("Pit-to-pit")
-    top2bot = g("Top-to-bottom")
-    pit2sleeve = g("Pit-to-sleeve")
-    waist = g("Waist")
-    inseam = g("Inseam")
-    rise = g("Rise")
-    leg_opening = g("Leg Opening")
-    hashtags = g("Hashtags")
+    from src.depop_automation.description_writer import compose_listing_description
 
-    category = (selected_buttons.get("Category") or "").strip()
-    subcategory = (selected_buttons.get("Subcategory") or "").strip()
-
-    if subcategory == "T-shirts":
-        details = (
-            (f"Pit-to-pit: {pit2pit}\n" if pit2pit else "")
-            + (f"Top-to-bottom: {top2bot}\n" if top2bot else "")
-        ).strip()
-    elif category == "Bottoms":
-        details = (
-            (f"Waist: {waist}\n" if waist else "")
-            + (f"Inseam: {inseam}\n" if inseam else "")
-            + (f"Rise: {rise}\n" if rise else "")
-            + (f"Leg Opening: {leg_opening}\n" if leg_opening else "")
-        ).strip()
-    elif category == "Footwear":
-        details = ""
-    else:
-        details = (
-            (f"Pit-to-pit: {pit2pit}\n" if pit2pit else "")
-            + (f"Top-to-bottom: {top2bot}\n" if top2bot else "")
-            + (f"Pit-to-sleeve: {pit2sleeve}\n" if pit2sleeve else "")
-        ).strip()
-
-    tail = (
-        "All orders shipped next day.\n"
-        "Priority shipping upgrade available prior to purchase.\n"
-        "Please message me with any questions!"
-    )
-    if hashtags:
-        tail = f"{tail}\n\n{hashtags}"
-
-    parts = []
-    if title:
-        parts.append(title)
-    if body:
-        parts.append(body)
-    if details:
-        parts.append(details)
-    parts.append(tail)
-
-    fulldesc = "\n\n".join(p for p in parts if p).strip()
-    return fulldesc[:1000]
+    return compose_listing_description(text_input, selected_buttons)
 
 
 def _depop_csv_path() -> Path:

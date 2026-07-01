@@ -21,6 +21,7 @@ class ListingScreen(tk.Frame):
         "text", "Hashtags",
         "text", "Size", 
         "text", "Brand",
+        "text", "Country of Origin",
         "text", "Bought For Price",
         "text", "Location",
         "text", "Listing Price",
@@ -54,6 +55,7 @@ class ListingScreen(tk.Frame):
 
         self.grailed_enabled = tk.BooleanVar(master=controller, value=False)
         self.ebay_enabled = tk.BooleanVar(master=controller, value=False)
+        self.facebook_enabled = tk.BooleanVar(master=controller, value=False)
         self.sheets_enabled = tk.BooleanVar(master=controller, value=True)
 
         self.row_index = 0
@@ -104,6 +106,52 @@ class ListingScreen(tk.Frame):
         self.main_frame = tk.Frame(self.scrollable_frame, bg=self.BG_COLOR)
         self.main_frame.pack(fill="x", pady=10)
 
+        # Platform toggles live outside the form grid so they don't steal width
+        # from text fields (four columns in row 0 was cropping inputs).
+        self.checkbox_frame = tk.Frame(self.main_frame, bg=self.BG_COLOR)
+        self.checkbox_frame.pack(fill="x", padx=10, pady=(0, 4))
+
+        cb_kw = dict(
+            font=(self.FONT_FAMILY, 12, "bold"),
+            bg=self.BG_COLOR,
+            fg=self.TEXT_COLOR,
+            selectcolor=self.BG_COLOR,
+            activebackground=self.BG_COLOR,
+            activeforeground=self.TEXT_COLOR,
+        )
+
+        self.sheets_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Track Expenses in Sheets?",
+            variable=self.sheets_enabled,
+            **cb_kw,
+        )
+        self.grailed_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Draft on Grailed?",
+            variable=self.grailed_enabled,
+            command=self.build_form,
+            **cb_kw,
+        )
+        self.ebay_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Draft on Ebay?",
+            variable=self.ebay_enabled,
+            command=self.build_form,
+            **cb_kw,
+        )
+        self.facebook_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Facebook Marketplace?",
+            variable=self.facebook_enabled,
+            **cb_kw,
+        )
+
+        self.sheets_checkbox.grid(row=0, column=0, sticky="w", padx=(0, 16), pady=2)
+        self.grailed_checkbox.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
+        self.ebay_checkbox.grid(row=0, column=2, sticky="w", padx=(0, 16), pady=2)
+        self.facebook_checkbox.grid(row=1, column=0, columnspan=4, sticky="w", padx=0, pady=2)
+
         self.form_frame = tk.LabelFrame(
             self.main_frame,
             text="Item Details",
@@ -115,50 +163,8 @@ class ListingScreen(tk.Frame):
         )
         self.form_frame.pack(fill="x", padx=10, pady=10)
 
-        # Make "controls" column expand
         self.form_frame.grid_columnconfigure(0, weight=0)
         self.form_frame.grid_columnconfigure(1, weight=1)
-
-        # Checkboxes row (row 0)
-        self.sheets_checkbox = tk.Checkbutton(
-            self.form_frame,
-            text="Track Expenses in Sheets?",
-            variable=self.sheets_enabled,
-            font=(self.FONT_FAMILY, 12, "bold"),
-            bg=self.BG_COLOR,
-            fg=self.TEXT_COLOR,
-            selectcolor=self.BG_COLOR,
-            activebackground=self.BG_COLOR,
-            activeforeground=self.TEXT_COLOR,
-        )
-        self.grailed_checkbox = tk.Checkbutton(
-            self.form_frame,
-            text="Draft on Grailed?",
-            variable=self.grailed_enabled,
-            font=(self.FONT_FAMILY, 12, "bold"),
-            bg=self.BG_COLOR,
-            fg=self.TEXT_COLOR,
-            selectcolor=self.BG_COLOR,
-            activebackground=self.BG_COLOR,
-            activeforeground=self.TEXT_COLOR,
-            command=self.build_form,
-        )
-        self.ebay_checkbox = tk.Checkbutton(
-            self.form_frame,
-            text="Draft on Ebay?",
-            variable=self.ebay_enabled,
-            font=(self.FONT_FAMILY, 12, "bold"),
-            bg=self.BG_COLOR,
-            fg=self.TEXT_COLOR,
-            selectcolor=self.BG_COLOR,
-            activebackground=self.BG_COLOR,
-            activeforeground=self.TEXT_COLOR,
-            command=self.build_form,
-        )
-
-        self.sheets_checkbox.grid(row=0, column=0, sticky="w", padx=10, pady=(0, 8))
-        self.grailed_checkbox.grid(row=0, column=1, sticky="w", padx=10, pady=(0, 8))
-        self.ebay_checkbox.grid(row=0, column=2, sticky="w", padx=10, pady=(0, 8))
 
         self.build_form()
 
@@ -328,10 +334,9 @@ class ListingScreen(tk.Frame):
     # FORM BUILDING
     # ----------------------------
     def build_form(self):
-        # Remove widgets beyond row 0
+        # Clear form fields only (checkbox_frame is separate).
         for widget in self.form_frame.grid_slaves():
-            if int(widget.grid_info()["row"]) > 0:
-                widget.destroy()
+            widget.destroy()
 
         # Keep selections, but remove old button refs
         for btn in list(state.all_buttons.keys()):
@@ -346,7 +351,7 @@ class ListingScreen(tk.Frame):
         state.textbox_dict.clear()
 
         self._preserved_text_values = preserved_text_values
-        self.row_index = 1
+        self.row_index = 0
 
         i = 0
         while i < len(self.DEPOP_FORM_ORDER):
@@ -587,11 +592,28 @@ class ListingScreen(tk.Frame):
                 import traceback
                 traceback.print_exc()
 
+        selected = state.selected_buttons.copy()
+        text_input = state.text_inputs_data.copy()
+
         threading.Thread(
             target=self.controller.create_depop_draft,
-            args=(state.selected_buttons.copy(), state.text_inputs_data.copy()),
+            args=(selected, text_input),
             daemon=True,
         ).start()
+
+        if self.facebook_enabled.get():
+            threading.Thread(
+                target=self.controller.create_facebook_draft,
+                args=(selected, text_input),
+                daemon=True,
+            ).start()
+
+        if self.grailed_enabled.get():
+            threading.Thread(
+                target=self.controller.create_grailed_draft,
+                args=(selected, text_input),
+                daemon=True,
+            ).start()
 
         self.reset_form()
 

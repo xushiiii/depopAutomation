@@ -26,7 +26,7 @@ class MachinePaths:
 _DESKTOP = MachinePaths(
     edge_user_data_dir=r"C:\Users\Taylor Xu\AppData\Local\Microsoft\Edge\User Data",
     edge_profile_dir="Default",
-    edge_driver_path=r"C:\Users\Taylor Xu\Downloads\edgedriver_win64 (2)\msedgedriver.exe",
+    edge_driver_path=r"C:\Users\Taylor Xu\Downloads\edgedriver_win64\msedgedriver.exe",
     service_account_file=r"C:\Users\Taylor Xu\Downloads\resellingautomation-1044349da8d8.json",
     depop_csv_path=Path(r"C:\Users\Taylor Xu\Downloads") / DEPOP_CSV_FILENAME,
     depop_earnings_log_dir=Path(r"C:\Users\Taylor Xu\OneDrive\Desktop\depop_earnings"),
