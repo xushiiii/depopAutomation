@@ -8,6 +8,7 @@ This replaces the Selenium draft flow without removing it. To switch back,
 re-import and pass `create_depop_draft` in `src/main.py`.
 """
 import csv
+import math
 import threading
 from pathlib import Path
 
@@ -234,6 +235,23 @@ def _format_price(value) -> str:
         return raw
 
 
+def adjusted_marketplace_price(value, *, keep_fraction: float) -> str:
+    """
+    Form Listing Price is the eBay sold/comps price.
+    Apply keep_fraction (e.g. 0.90 / 0.85) and round UP to the nearest dollar.
+    """
+    formatted = _format_price(value)
+    if not formatted:
+        return ""
+    try:
+        amount = float(formatted)
+    except ValueError:
+        return formatted
+    if amount <= 0:
+        return "0"
+    return str(int(math.ceil(amount * keep_fraction)))
+
+
 def _build_description(text_input: dict, selected_buttons: dict) -> str:
     from src.depop_automation.description_writer import compose_listing_description
 
@@ -263,6 +281,13 @@ def _build_row(selected_buttons: dict, text_input: dict) -> list:
     brand = ""  # Depop CSV: leave Brand empty (set manually after import).
     size = (text_input.get("Size") or "").strip()
     sku = (text_input.get("Location") or "").strip()
+
+    # Also put SKU in the description (after hashtags) — Depop's SKU column
+    # often doesn't surface after import.
+    if sku:
+        suffix = f"\n\n{sku}"
+        description = (description[: max(0, 1000 - len(suffix))] + suffix).strip()
+
 
     condition_label = (selected_buttons.get("Condition") or "").strip()
     condition_code = CONDITION_MAP.get(condition_label, "")

@@ -1,11 +1,14 @@
-import tkinter as tk 
+import tkinter as tk
+
+from tkinterdnd2 import TkinterDnD
 
 from src.machine_paths import set_machine
-from src.screens.home import HomeScreen 
+from src.screens.home import HomeScreen
 from src.screens.listing import ListingScreen
-from src.screens.earnings import EarningsScreen 
+from src.screens.earnings import EarningsScreen
 
-class App(tk.Tk):
+
+class App(TkinterDnD.Tk):
 
     def __init__(
         self,
@@ -14,6 +17,7 @@ class App(tk.Tk):
         upload_earnings,
         create_facebook_draft,
         create_grailed_draft,
+        create_vinted_draft,
     ):
 
         super().__init__()
@@ -21,6 +25,7 @@ class App(tk.Tk):
         self.upload_earnings = upload_earnings
         self.create_facebook_draft = create_facebook_draft
         self.create_grailed_draft = create_grailed_draft 
+        self.create_vinted_draft = create_vinted_draft
 
         self.title("Reselling Automation")
         self.geometry("1200x700")
@@ -75,12 +80,14 @@ def run_app(
     upload_earnings,
     create_facebook_draft,
     create_grailed_draft,
+    create_vinted_draft,
 ):
     app = App(
         create_depop_draft=create_depop_draft,
         upload_earnings=upload_earnings,
         create_facebook_draft=create_facebook_draft,
         create_grailed_draft=create_grailed_draft,
+        create_vinted_draft=create_vinted_draft,
     )
     app.mainloop()
 

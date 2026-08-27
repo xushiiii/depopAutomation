@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "Listing Helper",
+  "version": "0.8.17",
+  "description": "Listing draft helper for Depop, Facebook Marketplace, and Vinted.",
+  "permissions": ["activeTab", "storage", "tabs", "scripting", "debugger"],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://www.depop.com/*",
+    "https://depop.com/*",
+    "https://www.facebook.com/*",
+    "https://facebook.com/*",
+    "https://www.vinted.com/*",
+    "https://vinted.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Listing Helper",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.vinted.com/items/new*",
+        "https://vinted.com/items/new*"
+      ],
+      "js": ["vinted_mens_map.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.depop.com/*",
+        "https://depop.com/*"
+      ],
+      "js": ["depop_content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.facebook.com/marketplace/create/*",
+        "https://facebook.com/marketplace/create/*"
+      ],
+      "js": ["facebook_content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

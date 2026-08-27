@@ -1,2 +1,4 @@
+Pillow>=10.0.0
+tkinterdnd2>=0.4.2
 selenium>=4.0.0
-
+pyautogui>=0.9.54

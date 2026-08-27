@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 16px;
+        min-width: 280px;
+      }
+      button {
+        width: 100%;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 7px;
+        background: #007782;
+        color: white;
+        font-weight: 600;
+        cursor: pointer;
+        margin-bottom: 8px;
+      }
+      button:hover {
+        background: #00616a;
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: wait;
+      }
+      button.secondary {
+        background: #444;
+      }
+      button.secondary:hover {
+        background: #333;
+      }
+      button.depop {
+        background: #ff2300;
+      }
+      button.depop:hover {
+        background: #d91e00;
+      }
+      button.facebook {
+        background: #1877f2;
+      }
+      button.facebook:hover {
+        background: #0f65d2;
+      }
+      #status {
+        min-height: 60px;
+        margin-top: 4px;
+        color: #555;
+        font-size: 12px;
+        line-height: 1.4;
+        white-space: pre-wrap;
+      }
+      p.hint {
+        margin: 0 0 12px;
+        color: #666;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <strong>Listing Helper</strong>
+    <p class="hint">
+      Submit listings in the Python form, open that platform’s sell page, then
+      process its queue. Facebook uses Depop-marked photos; Vinted uses its own
+      photo order from the form.
+    </p>
+    <button id="process-depop-queue" class="depop" type="button">
+      Process queued Depop drafts
+    </button>
+    <button id="process-facebook-queue" class="facebook" type="button">
+      Process queued Facebook drafts
+    </button>
+    <button id="process-vinted-queue" type="button">
+      Process queued Vinted drafts
+    </button>
+    <button id="fill-listing" type="button">Fill test listing</button>
+    <button id="fill-title" class="secondary" type="button">Fill title / description only</button>
+    <p id="status" role="status"></p>
+    <script src="popup.js"></script>
+  </body>
+</html>

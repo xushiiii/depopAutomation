@@ -14,6 +14,7 @@ DEPOP_CSV_FILENAME = "depop_drafts.csv"
 class MachinePaths:
     edge_user_data_dir: str
     edge_profile_dir: str
+    edge_automation_user_data_dir: str
     edge_driver_path: str
     service_account_file: str
     depop_csv_path: Path
@@ -26,6 +27,7 @@ class MachinePaths:
 _DESKTOP = MachinePaths(
     edge_user_data_dir=r"C:\Users\Taylor Xu\AppData\Local\Microsoft\Edge\User Data",
     edge_profile_dir="Default",
+    edge_automation_user_data_dir=r"C:\Users\Taylor Xu\EdgeAutomationProfile",
     edge_driver_path=r"C:\Users\Taylor Xu\Downloads\edgedriver_win64\msedgedriver.exe",
     service_account_file=r"C:\Users\Taylor Xu\Downloads\resellingautomation-1044349da8d8.json",
     depop_csv_path=Path(r"C:\Users\Taylor Xu\Downloads") / DEPOP_CSV_FILENAME,
@@ -38,6 +40,7 @@ _DESKTOP = MachinePaths(
 _LAPTOP = MachinePaths(
     edge_user_data_dir=r"C:\Users\taylo\AppData\Local\Microsoft\Edge\User Data",
     edge_profile_dir="Default",
+    edge_automation_user_data_dir=r"C:\Users\taylo\EdgeAutomationProfile",
     edge_driver_path=r"C:\Users\taylo\Downloads\edgedriver_win64 (1)\msedgedriver.exe",
     service_account_file=r"C:\Users\taylo\Downloads\resellingautomation-7a1c1c833f65.json",
     depop_csv_path=Path(r"C:\Users\taylo\Downloads") / DEPOP_CSV_FILENAME,

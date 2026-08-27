@@ -1,5 +1,6 @@
 from selenium.common.exceptions import ElementClickInterceptedException
 from src.depop_automation.human_pause import pause_medium, pause_short
+from src.listing_measurements import measurement_fields_for
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
@@ -47,38 +48,18 @@ def compose_listing_description(
     g = lambda k: (text_input.get(k) or "").strip()
     title = g("Title")
     body = g("Description")
-    pit2pit = g("Pit-to-pit")
-    top2bot = g("Top-to-bottom")
-    pit2sleeve = g("Pit-to-sleeve")
-    waist = g("Waist")
-    inseam = g("Inseam")
-    rise = g("Rise")
-    leg_opening = g("Leg Opening")
     hashtags = g("Hashtags")
 
     category = (selected_buttons.get("Category") or "").strip()
     subcategory = (selected_buttons.get("Subcategory") or "").strip()
+    allowed = measurement_fields_for(category, subcategory)
 
-    if subcategory == "T-shirts":
-        details = (
-            (f"Pit-to-pit: {pit2pit}\n" if pit2pit else "")
-            + (f"Top-to-bottom: {top2bot}\n" if top2bot else "")
-        ).strip()
-    elif category == "Bottoms":
-        details = (
-            (f"Waist: {waist}\n" if waist else "")
-            + (f"Inseam: {inseam}\n" if inseam else "")
-            + (f"Rise: {rise}\n" if rise else "")
-            + (f"Leg Opening: {leg_opening}\n" if leg_opening else "")
-        ).strip()
-    elif category == "Footwear":
-        details = ""
-    else:
-        details = (
-            (f"Pit-to-pit: {pit2pit}\n" if pit2pit else "")
-            + (f"Top-to-bottom: {top2bot}\n" if top2bot else "")
-            + (f"Pit-to-sleeve: {pit2sleeve}\n" if pit2sleeve else "")
-        ).strip()
+    detail_lines = []
+    for field in allowed:
+        value = g(field)
+        if value:
+            detail_lines.append(f"{field}: {value}")
+    details = "\n".join(detail_lines).strip()
 
     parts = []
     if title:

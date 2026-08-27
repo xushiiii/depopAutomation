@@ -78,6 +78,36 @@ def _attach_mode_help() -> str:
     )
 
 
+def _launch_mode_help() -> str:
+    return (
+        "Edge failed to launch for automation.\n"
+        "Try one of these:\n"
+        "  1. Set VINTED_ATTACH = True in src/vinted_test.py, then start Edge with:\n"
+        '       cd "C:\\Program Files (x86)\\Microsoft\\Edge\\Application"\n'
+        f"       .\\msedge.exe --remote-debugging-port={EDGE_REMOTE_DEBUG_PORT} "
+        '--user-data-dir="C:\\EdgeDebugProfile"\n'
+        "     Log into Vinted in that window, then run the test again.\n"
+        "  2. Close ALL Edge windows, wait a few seconds, and retry.\n"
+        "  3. Confirm msedgedriver version matches Edge (edge://version)."
+    )
+
+
+def _apply_stealth(driver) -> None:
+    """Reduce obvious Selenium fingerprints (not foolproof on strict sites)."""
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": (
+                    "Object.defineProperty(navigator, 'webdriver', "
+                    "{get: () => undefined});"
+                )
+            },
+        )
+    except Exception:
+        pass
+
+
 def _new_edge_driver(*, attach: bool | None = None):
     use_attach = ATTACH_TO_EXISTING_EDGE if attach is None else attach
 
@@ -96,16 +126,17 @@ def _new_edge_driver(*, attach: bool | None = None):
             "debuggerAddress", f"127.0.0.1:{EDGE_REMOTE_DEBUG_PORT}"
         )
     else:
-        edge_options.add_argument(f"user-data-dir={paths.edge_user_data_dir}")
+        edge_options.add_argument(f"user-data-dir={paths.edge_automation_user_data_dir}")
         edge_options.add_argument(f"profile-directory={paths.edge_profile_dir}")
 
         edge_options.add_argument("--no-sandbox")
         edge_options.add_argument("--disable-dev-shm-usage")
         edge_options.add_argument("--disable-blink-features=AutomationControlled")
+        edge_options.add_experimental_option("excludeSwitches", ["enable-logging", "enable-automation"])
+        edge_options.add_experimental_option("useAutomationExtension", False)
 
         # Reduce Chromium / DevTools noise
         edge_options.add_argument("--log-level=3")
-        edge_options.add_experimental_option("excludeSwitches", ["enable-logging"])
 
     service = _edge_service(paths.edge_driver_path)
 
@@ -118,6 +149,7 @@ def _new_edge_driver(*, attach: bool | None = None):
 
     driver.set_page_load_timeout(60)
     driver.implicitly_wait(10)
+    _apply_stealth(driver)
     if not use_attach:
         driver.maximize_window()
     return driver

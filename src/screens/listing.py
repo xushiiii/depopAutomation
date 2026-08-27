@@ -1,8 +1,25 @@
 # src/screens/listing.py
 import tkinter as tk
-import threading
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+from tkinterdnd2 import DND_FILES
 
 from src.helpers.tab_nav import focus_next_widget
+from src.listing_measurements import (
+    clear_inapplicable_measurements,
+    measurement_fields_for,
+)
+from src.listing_photos import (
+    DEPOP_MAX_PHOTOS,
+    VINTED_MAX_PHOTOS,
+    depop_photo_paths,
+    is_image_path,
+    next_depop_order,
+    renumber_depop_orders,
+    vinted_photo_paths,
+)
 from src.options import (
     options,
     subcategory_options,
@@ -21,7 +38,6 @@ class ListingScreen(tk.Frame):
         "text", "Hashtags",
         "text", "Size", 
         "text", "Brand",
-        "text", "Country of Origin",
         "text", "Bought For Price",
         "text", "Location",
         "text", "Listing Price",
@@ -36,11 +52,7 @@ class ListingScreen(tk.Frame):
         "button", "Age",
         "button", "Style",
     ]
-    MEASUREMENTS = {
-        "Tops": ["Pit-to-pit", "Top-to-bottom", "Pit-to-sleeve"], 
-        "Bottoms": ["Waist", "Inseam", "Rise", "Leg Opening"], 
-        "Coats and jackets" : ["Pit-to-pit", "Top-to-bottom", "Pit-to-sleeve"]
-    }
+    # Measurement fields are driven by measurement_fields_for(category, subcategory).
 
     BG_COLOR = "#f0f0f0"
     ACCENT_COLOR = "#4a7abc"
@@ -53,10 +65,18 @@ class ListingScreen(tk.Frame):
         super().__init__(parent, bg=self.BG_COLOR)
         self.controller = controller
 
-        self.grailed_enabled = tk.BooleanVar(master=controller, value=False)
         self.ebay_enabled = tk.BooleanVar(master=controller, value=False)
         self.facebook_enabled = tk.BooleanVar(master=controller, value=False)
+        self.vinted_enabled = tk.BooleanVar(master=controller, value=False)
         self.sheets_enabled = tk.BooleanVar(master=controller, value=True)
+        self._photo_images: list[ImageTk.PhotoImage] = []
+        self._photo_base_cache: dict[str, Image.Image] = {}
+        self._photo_tk_cache: dict[tuple[str, int | None], ImageTk.PhotoImage] = {}
+        self._photo_thumb_buttons: list[tk.Button] = []
+        try:
+            self._photo_badge_font = ImageFont.truetype("arial.ttf", 14)
+        except OSError:
+            self._photo_badge_font = ImageFont.load_default()
 
         self.row_index = 0
         self._build_ui()
@@ -126,13 +146,6 @@ class ListingScreen(tk.Frame):
             variable=self.sheets_enabled,
             **cb_kw,
         )
-        self.grailed_checkbox = tk.Checkbutton(
-            self.checkbox_frame,
-            text="Draft on Grailed?",
-            variable=self.grailed_enabled,
-            command=self.build_form,
-            **cb_kw,
-        )
         self.ebay_checkbox = tk.Checkbutton(
             self.checkbox_frame,
             text="Draft on Ebay?",
@@ -146,11 +159,19 @@ class ListingScreen(tk.Frame):
             variable=self.facebook_enabled,
             **cb_kw,
         )
+        self.vinted_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Draft on Vinted?",
+            variable=self.vinted_enabled,
+            **cb_kw,
+        )
 
         self.sheets_checkbox.grid(row=0, column=0, sticky="w", padx=(0, 16), pady=2)
-        self.grailed_checkbox.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
-        self.ebay_checkbox.grid(row=0, column=2, sticky="w", padx=(0, 16), pady=2)
-        self.facebook_checkbox.grid(row=1, column=0, columnspan=4, sticky="w", padx=0, pady=2)
+        self.ebay_checkbox.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
+        self.facebook_checkbox.grid(row=1, column=0, sticky="w", padx=(0, 16), pady=2)
+        self.vinted_checkbox.grid(row=1, column=1, sticky="w", padx=0, pady=2)
+
+        self._build_photos_section()
 
         self.form_frame = tk.LabelFrame(
             self.main_frame,
@@ -574,6 +595,386 @@ class ListingScreen(tk.Frame):
         self.row_index += 1
 
     # ----------------------------
+    # PHOTOS
+    # ----------------------------
+    def _build_photos_section(self):
+        self.photos_frame = tk.LabelFrame(
+            self.main_frame,
+            text="Photos",
+            font=(self.FONT_FAMILY, 12, "bold"),
+            bg=self.BG_COLOR,
+            fg=self.TEXT_COLOR,
+            padx=15,
+            pady=15,
+        )
+        self.photos_frame.pack(fill="x", padx=10, pady=10)
+
+        toolbar = tk.Frame(self.photos_frame, bg=self.BG_COLOR)
+        toolbar.pack(fill="x", pady=(0, 8))
+
+        tk.Button(
+            toolbar,
+            text="Add photos",
+            font=(self.FONT_FAMILY, 10, "bold"),
+            command=self.add_photos,
+            bd=2,
+            relief="raised",
+            bg="#ffffff",
+            fg=self.TEXT_COLOR,
+            activebackground="#dbeafe",
+            activeforeground=self.TEXT_COLOR,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            toolbar,
+            text="Clear photos",
+            font=(self.FONT_FAMILY, 10, "bold"),
+            command=self.clear_photos,
+            bd=2,
+            relief="raised",
+            bg="#f8d7da",
+            fg="#842029",
+            activebackground="#e35d6a",
+            activeforeground="#ffffff",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 8))
+
+        self.photos_status = tk.Label(
+            toolbar,
+            text="",
+            font=(self.FONT_FAMILY, 10),
+            bg=self.BG_COLOR,
+            fg=self.TEXT_COLOR,
+        )
+        self.photos_status.pack(side="left", padx=8)
+
+        hint = tk.Label(
+            self.photos_frame,
+            text=(
+                "Drag photos here or use Add photos. "
+                "Vinted uses add/drop order (max 20). "
+                "Click a photo to mark it for Depop — check order is Depop upload order (max 8)."
+            ),
+            font=(self.FONT_FAMILY, 9),
+            bg=self.BG_COLOR,
+            fg="#666666",
+            wraplength=720,
+            justify="left",
+        )
+        hint.pack(anchor="w", pady=(0, 8))
+
+        self.photos_drop_hint = tk.Label(
+            self.photos_frame,
+            text="Drop images here",
+            font=(self.FONT_FAMILY, 11),
+            bg="#ececec",
+            fg="#666666",
+            pady=18,
+        )
+        self.photos_drop_hint.pack(fill="x", pady=(0, 8))
+
+        self.photos_grid = tk.Frame(self.photos_frame, bg=self.BG_COLOR)
+        self.photos_grid.pack(fill="x")
+        self._enable_photo_drag_drop()
+        self.refresh_photos_grid()
+
+    def _enable_photo_drag_drop(self):
+        """Accept Explorer file drops on the Photos section."""
+        for widget in (
+            self.photos_frame,
+            self.photos_drop_hint,
+            self.photos_grid,
+        ):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_photos_dropped)
+            except Exception as exc:
+                print(f"[Photos] Drag-and-drop unavailable: {exc}")
+                return
+
+    def _parse_dropped_paths(self, data: str) -> list[str]:
+        try:
+            parts = self.tk.splitlist(data)
+        except tk.TclError:
+            parts = data.split()
+        return [str(Path(part)) for part in parts if part]
+
+    def _on_photos_dropped(self, event):
+        paths = self._parse_dropped_paths(event.data or "")
+        self._ingest_photo_paths(paths)
+        return event.action
+
+    def _update_photos_status(self):
+        total = len(state.listing_photos)
+        depop_count = sum(
+            1 for photo in state.listing_photos if photo.get("depop_order") is not None
+        )
+        vinted_count = min(total, VINTED_MAX_PHOTOS)
+        self.photos_status.config(
+            text=(
+                f"Depop {depop_count}/{DEPOP_MAX_PHOTOS}  ·  "
+                f"Vinted {vinted_count}/{VINTED_MAX_PHOTOS}"
+            )
+        )
+        if hasattr(self, "photos_drop_hint"):
+            if total:
+                self.photos_drop_hint.pack_forget()
+            else:
+                self.photos_drop_hint.pack(fill="x", pady=(0, 8), before=self.photos_grid)
+
+    def add_photos(self):
+        paths = filedialog.askopenfilenames(
+            title="Select listing photos",
+            filetypes=[
+                ("Image files", "*.jpg *.jpeg *.png *.webp *.gif *.bmp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not paths:
+            return
+        self._ingest_photo_paths(paths)
+
+    def _ingest_photo_paths(self, paths):
+        if not paths:
+            return
+
+        existing = {photo["path"] for photo in state.listing_photos}
+        added = 0
+        skipped_cap = 0
+
+        # Keep drop/selection order — that becomes Vinted thumbnail/upload order.
+        for raw_path in paths:
+            path = str(Path(raw_path))
+            if Path(path).is_dir():
+                # One-level folder expand, newest files not re-sorted — keep name order.
+                nested = sorted(
+                    (
+                        str(child)
+                        for child in Path(path).iterdir()
+                        if child.is_file() and is_image_path(str(child))
+                    ),
+                    key=lambda p: Path(p).name.lower(),
+                )
+                for child_path in nested:
+                    if child_path in existing:
+                        continue
+                    if len(state.listing_photos) >= VINTED_MAX_PHOTOS:
+                        skipped_cap += 1
+                        continue
+                    state.listing_photos.append(
+                        {"path": child_path, "depop_order": None}
+                    )
+                    existing.add(child_path)
+                    added += 1
+                continue
+
+            if not is_image_path(path) or path in existing:
+                continue
+            if len(state.listing_photos) >= VINTED_MAX_PHOTOS:
+                skipped_cap += 1
+                continue
+            state.listing_photos.append({"path": path, "depop_order": None})
+            existing.add(path)
+            added += 1
+
+        self.refresh_photos_grid()
+        if skipped_cap:
+            messagebox.showinfo(
+                "Photo limit",
+                f"Added {added} photo(s). "
+                f"Skipped {skipped_cap} because Vinted max is {VINTED_MAX_PHOTOS}.",
+            )
+        elif added == 0 and paths:
+            messagebox.showinfo(
+                "Photos",
+                "No new image files were added from that drop/selection.",
+            )
+
+    def clear_photos(self):
+        state.listing_photos.clear()
+        self._photo_base_cache.clear()
+        self._photo_tk_cache.clear()
+        self.refresh_photos_grid()
+        self.photos_status.config(text="Photos cleared")
+        self.after(1200, self._update_photos_status)
+
+    def toggle_depop_photo(self, index: int):
+        if index < 0 or index >= len(state.listing_photos):
+            return
+
+        photo = state.listing_photos[index]
+        if photo.get("depop_order") is not None:
+            photo["depop_order"] = None
+            renumber_depop_orders(state.listing_photos)
+        else:
+            order = next_depop_order(state.listing_photos)
+            if order is None:
+                messagebox.showinfo(
+                    "Depop photo limit",
+                    f"Depop allows at most {DEPOP_MAX_PHOTOS} photos. Uncheck one first.",
+                )
+                return
+            photo["depop_order"] = order
+
+        # Update badges in place — don't rebuild/redecode the whole grid.
+        self._refresh_photo_badges()
+
+    def remove_photo(self, index: int):
+        if index < 0 or index >= len(state.listing_photos):
+            return
+        removed = state.listing_photos.pop(index)
+        path = removed.get("path")
+        if path:
+            self._photo_base_cache.pop(path, None)
+            for key in list(self._photo_tk_cache):
+                if key[0] == path:
+                    del self._photo_tk_cache[key]
+        renumber_depop_orders(state.listing_photos)
+        self.refresh_photos_grid()
+
+    def _load_base_thumbnail(self, path: str) -> Image.Image:
+        cached = self._photo_base_cache.get(path)
+        if cached is not None:
+            return cached
+
+        image = Image.open(path)
+        image = image.convert("RGB")
+        image.thumbnail((112, 112))
+        canvas = Image.new("RGB", (112, 112), "#e5e5e5")
+        offset = ((112 - image.width) // 2, (112 - image.height) // 2)
+        canvas.paste(image, offset)
+        self._photo_base_cache[path] = canvas
+        return canvas
+
+    def _make_thumbnail(self, path: str, depop_order: int | None) -> ImageTk.PhotoImage:
+        cache_key = (path, depop_order)
+        cached = self._photo_tk_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        canvas = self._load_base_thumbnail(path).copy()
+        if depop_order is not None:
+            draw = ImageDraw.Draw(canvas)
+            draw.ellipse((4, 4, 28, 28), fill="#ff2300")
+            label = str(depop_order)
+            bbox = draw.textbbox((0, 0), label, font=self._photo_badge_font)
+            text_w = bbox[2] - bbox[0]
+            text_h = bbox[3] - bbox[1]
+            draw.text(
+                (16 - text_w / 2, 16 - text_h / 2 - 1),
+                label,
+                fill="white",
+                font=self._photo_badge_font,
+            )
+            draw.rectangle((0, 0, 111, 111), outline="#ff2300", width=3)
+
+        photo_image = ImageTk.PhotoImage(canvas)
+        self._photo_tk_cache[cache_key] = photo_image
+        return photo_image
+
+    def _refresh_photo_badges(self):
+        """Fast path for Depop mark toggles: swap images without rebuilding widgets."""
+        if len(self._photo_thumb_buttons) != len(state.listing_photos):
+            self.refresh_photos_grid()
+            return
+
+        self._photo_images.clear()
+        for index, photo in enumerate(state.listing_photos):
+            button = self._photo_thumb_buttons[index]
+            try:
+                thumb = self._make_thumbnail(photo["path"], photo.get("depop_order"))
+            except Exception as exc:
+                print(f"[Photos] Could not update {photo['path']}: {exc}")
+                continue
+            self._photo_images.append(thumb)
+            try:
+                button.configure(image=thumb, text="")
+            except tk.TclError:
+                self.refresh_photos_grid()
+                return
+
+        self._update_photos_status()
+
+    def refresh_photos_grid(self):
+        for child in self.photos_grid.winfo_children():
+            child.destroy()
+        self._photo_images.clear()
+        self._photo_thumb_buttons = []
+
+        # Drop tk image cache entries for removed paths.
+        live_paths = {photo["path"] for photo in state.listing_photos}
+        for path in list(self._photo_base_cache):
+            if path not in live_paths:
+                del self._photo_base_cache[path]
+        for key in list(self._photo_tk_cache):
+            if key[0] not in live_paths:
+                del self._photo_tk_cache[key]
+
+        columns = 5
+        for index, photo in enumerate(state.listing_photos):
+            cell = tk.Frame(self.photos_grid, bg=self.BG_COLOR, bd=0)
+            cell.grid(row=index // columns, column=index % columns, padx=6, pady=6)
+
+            try:
+                thumb = self._make_thumbnail(photo["path"], photo.get("depop_order"))
+            except Exception as exc:
+                print(f"[Photos] Could not load {photo['path']}: {exc}")
+                thumb = None
+
+            if thumb is not None:
+                self._photo_images.append(thumb)
+                btn = tk.Button(
+                    cell,
+                    image=thumb,
+                    command=lambda i=index: self.toggle_depop_photo(i),
+                    bd=0,
+                    relief="flat",
+                    cursor="hand2",
+                )
+                btn.pack()
+                self._photo_thumb_buttons.append(btn)
+            else:
+                fallback = tk.Button(
+                    cell,
+                    text=Path(photo["path"]).name[:18],
+                    command=lambda i=index: self.toggle_depop_photo(i),
+                    width=14,
+                    height=5,
+                    wraplength=100,
+                )
+                fallback.pack()
+                self._photo_thumb_buttons.append(fallback)
+
+            name = Path(photo["path"]).name
+            if len(name) > 18:
+                name = name[:15] + "..."
+            tk.Label(
+                cell,
+                text=name,
+                font=(self.FONT_FAMILY, 8),
+                bg=self.BG_COLOR,
+                fg="#555555",
+            ).pack()
+
+            tk.Button(
+                cell,
+                text="Remove",
+                font=(self.FONT_FAMILY, 8),
+                command=lambda i=index: self.remove_photo(i),
+                bd=0,
+                fg="#a00",
+                bg=self.BG_COLOR,
+                cursor="hand2",
+            ).pack()
+
+        self._update_photos_status()
+
+    # ----------------------------
     # SUBMIT / RESET
     # ----------------------------
     def on_submit(self):
@@ -594,26 +995,53 @@ class ListingScreen(tk.Frame):
 
         selected = state.selected_buttons.copy()
         text_input = state.text_inputs_data.copy()
+        photos = [dict(photo) for photo in state.listing_photos]
+        depop_photos = depop_photo_paths(photos)
+        vinted_photos = vinted_photo_paths(photos)
 
-        threading.Thread(
-            target=self.controller.create_depop_draft,
-            args=(selected, text_input),
-            daemon=True,
-        ).start()
+        try:
+            self.controller.create_depop_draft(
+                selected, text_input, photos=depop_photos
+            )
+        except Exception as e:
+            print(f"[Depop] Could not queue draft: {e}")
+            import traceback
+            traceback.print_exc()
+            messagebox.showerror(
+                "Depop Queue",
+                f"Could not queue this listing for Depop:\n\n{e}",
+            )
+            return
 
         if self.facebook_enabled.get():
-            threading.Thread(
-                target=self.controller.create_facebook_draft,
-                args=(selected, text_input),
-                daemon=True,
-            ).start()
+            try:
+                self.controller.create_facebook_draft(
+                    selected, text_input, photos=depop_photos
+                )
+            except Exception as e:
+                print(f"[Facebook] Could not queue draft: {e}")
+                import traceback
+                traceback.print_exc()
+                messagebox.showerror(
+                    "Facebook Queue",
+                    f"Could not queue this listing for Facebook:\n\n{e}",
+                )
+                return
 
-        if self.grailed_enabled.get():
-            threading.Thread(
-                target=self.controller.create_grailed_draft,
-                args=(selected, text_input),
-                daemon=True,
-            ).start()
+        if self.vinted_enabled.get():
+            try:
+                self.controller.create_vinted_draft(
+                    selected, text_input, photos=vinted_photos
+                )
+            except Exception as e:
+                print(f"[Vinted] Could not queue draft: {e}")
+                import traceback
+                traceback.print_exc()
+                messagebox.showerror(
+                    "Vinted Queue",
+                    f"Could not queue this listing for Vinted:\n\n{e}",
+                )
+                return
 
         self.reset_form()
 
@@ -631,6 +1059,9 @@ class ListingScreen(tk.Frame):
         state.selected_materials.clear()
 
         state.text_inputs_data.clear()
+        state.listing_photos.clear()
+        self._photo_base_cache.clear()
+        self._photo_tk_cache.clear()
 
         for textbox in list(state.textbox_dict.values()):
             if textbox.winfo_exists():
@@ -638,10 +1069,13 @@ class ListingScreen(tk.Frame):
 
         self.update_all_buttons()
         self.build_form()
+        self.refresh_photos_grid()
         print("Form reset complete")
 
     def add_measurements(self):
         cat = state.selected_buttons.get("Category")
-        fields = self.MEASUREMENTS.get(cat, [])
+        subcat = state.selected_buttons.get("Subcategory")
+        fields = measurement_fields_for(cat, subcat)
+        clear_inapplicable_measurements(state.text_inputs_data, cat, subcat)
         for field in fields:
             self.create_text_input(self.form_frame, field)
