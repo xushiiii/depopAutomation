@@ -181,6 +181,25 @@
     return ((p?.textContent || node.textContent || "")).replace(/\s+/g, " ").trim();
   }
 
+  function normalizeDepopSize(sizeLabel, category) {
+    const text = String(sizeLabel || "").trim();
+    if (!text) {
+      return text;
+    }
+    if (/^[A-Za-z]+$/.test(text)) {
+      return text;
+    }
+    const match = text.replace(/,/g, "").match(/\d+(?:\.\d+)?/);
+    if (!match) {
+      return text;
+    }
+    const number = match[0];
+    if (String(category || "").trim().toLowerCase() === "bottoms") {
+      return `${number}"`;
+    }
+    return number;
+  }
+
   function genderLabel(gender) {
     const map = {
       Male: "Men",
@@ -1059,7 +1078,8 @@
     }
 
     if (listing.size) {
-      await pickExactOptions("variants", [listing.size], { maxSelect: 1 });
+      const depopSize = normalizeDepopSize(listing.size, listing.category);
+      await pickExactOptions("variants", [depopSize], { maxSelect: 1 });
       steps.push("size");
     }
 

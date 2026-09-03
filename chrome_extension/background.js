@@ -642,6 +642,13 @@ function vintedAssignFiles(name, mimeType, b64, last, total, bufferKey) {
     return { ok: true, buffered: window[bufferKey].length };
   }
 
+  const uploadButton = [...document.querySelectorAll("button")].find((btn) =>
+    /upload photos|add photos/i.test(btn.textContent || ""),
+  );
+  if (uploadButton) {
+    uploadButton.click();
+  }
+
   const input =
     document.querySelector('input[data-testid="add-photos-input"]') ||
     document.querySelector("#photos input[type='file']") ||

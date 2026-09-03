@@ -17,6 +17,7 @@ from src.depop_automation.occasion_select import select_occasion
 from src.depop_automation.material_select import select_material
 from src.depop_automation.brand_select import select_brand
 from src.depop_automation.condition_select import select_condition
+from src.depop_queue import normalize_depop_size
 from src.depop_automation.size_condition import select_size
 from src.depop_automation.quantity_select import select_quantity
 from src.depop_automation.color_select import select_colors
@@ -52,7 +53,11 @@ def create_depop_draft(selected_buttons, text_input):
     material = selected_buttons.get("Material", [])
     brand = text_input.get("Brand", "")
     condition = selected_buttons.get("Condition", "")
-    size = text_input.get("Size", "")
+    size = normalize_depop_size(
+        text_input.get("Size", ""),
+        category=category,
+        subcategory=subcategory,
+    )
     color = selected_buttons.get("Color", [])
     source = selected_buttons.get("Source", [])
     age = selected_buttons.get("Age", "")

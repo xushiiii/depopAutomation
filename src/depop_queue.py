@@ -23,15 +23,35 @@ def _as_list(value) -> list[str]:
     return [str(value).strip()]
 
 
-def _normalize_size(value) -> str:
-    """Form often uses 36\" for jeans; Depop size options are usually bare numbers."""
+def normalize_depop_size(
+    value,
+    *,
+    category: str = "",
+    subcategory: str = "",
+) -> str:
+    """Normalize form size for Depop dropdown matching.
+
+    Bottoms waist sizes must include inches (e.g. 33"), not bare 33.
+    """
     text = str(value or "").strip()
     if not text:
         return ""
     if re.fullmatch(r"[A-Za-z]+", text):
         return text.upper() if len(text) <= 3 else text
+
     match = re.search(r"\d+(?:\.\d+)?", text.replace(",", ""))
-    return match.group(0) if match else text
+    if not match:
+        return text
+
+    number = match.group(0)
+    if str(category or "").strip().lower() == "bottoms":
+        return f'{number}"'
+
+    return number
+
+
+def _normalize_size(value, *, category: str = "", subcategory: str = "") -> str:
+    return normalize_depop_size(value, category=category, subcategory=subcategory)
 
 
 def _normalize_source(labels: list[str]) -> list[str]:
@@ -81,7 +101,11 @@ def build_depop_payload(
         "materials": _as_list(selected_buttons.get("Material"))[:3],
         "brand": str(text_input.get("Brand") or "").strip(),
         "condition": str(selected_buttons.get("Condition") or "").strip(),
-        "size": _normalize_size(text_input.get("Size")),
+        "size": _normalize_size(
+            text_input.get("Size"),
+            category=category,
+            subcategory=subcategory,
+        ),
         "sku": str(text_input.get("Location") or "").strip(),
         "colors": _as_list(selected_buttons.get("Color"))[:2],
         "sources": _normalize_source(_as_list(selected_buttons.get("Source"))),

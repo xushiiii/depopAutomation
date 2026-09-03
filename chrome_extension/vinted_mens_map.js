@@ -157,10 +157,12 @@
   }
 
   function normalizeSizeLabel(size, sizeKind) {
-    const raw = String(size || "").trim();
+    let raw = String(size || "").trim();
     if (!raw) {
       return raw;
     }
+    // Depop waist sizes use 33"; Vinted does not — strip inch markers first.
+    raw = raw.replace(/["\u2033\u201d]/g, "").replace(/\s*in(?:ches)?\.?\s*$/i, "").trim();
 
     if (sizeKind === "shoes") {
       return raw.replace(/^uk\s*/i, "").trim();

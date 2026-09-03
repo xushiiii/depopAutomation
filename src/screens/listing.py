@@ -79,6 +79,9 @@ class ListingScreen(tk.Frame):
             self._photo_badge_font = ImageFont.load_default()
 
         self.row_index = 0
+        self._bought_for_original: float | None = None
+        self._bought_for_discount: int | None = None
+        self._discount_buttons: dict[int, tk.Button] = {}
         self._build_ui()
 
     def _build_ui(self):
@@ -214,8 +217,22 @@ class ListingScreen(tk.Frame):
     def _on_mouse_wheel(self, event):
         self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
 
+    def _sync_scroll_region(self):
+        """Force the scrollable form to shrink/grow after photos or form rebuild."""
+        self.update_idletasks()
+        bbox = self.canvas.bbox("all")
+        if bbox:
+            self.canvas.configure(scrollregion=bbox)
+        else:
+            self.canvas.configure(scrollregion=(0, 0, 0, 0))
+
     def on_text_change(self, label_name: str, textbox: tk.Text):
         state.text_inputs_data[label_name] = textbox.get("1.0", "end-1c").strip()
+        if label_name == "Bought For Price":
+            # Manual edits become the new base price; clear active discount.
+            self._bought_for_original = None
+            self._bought_for_discount = None
+            self._refresh_discount_button_styles()
 
     def create_button(self, parent_frame, row, col, category, button_text):
         btn = tk.Button(
@@ -359,6 +376,13 @@ class ListingScreen(tk.Frame):
         for widget in self.form_frame.grid_slaves():
             widget.destroy()
 
+        # Drop leftover row/column minsizes so the form can shrink after a reset.
+        rows, cols = self.form_frame.grid_size()
+        for r in range(rows):
+            self.form_frame.grid_rowconfigure(r, minsize=0, weight=0)
+        for c in range(max(cols, 2)):
+            self.form_frame.grid_columnconfigure(c, minsize=0, weight=(1 if c == 1 else 0))
+
         # Keep selections, but remove old button refs
         for btn in list(state.all_buttons.keys()):
             if not btn.winfo_exists():
@@ -400,6 +424,7 @@ class ListingScreen(tk.Frame):
                 state.text_inputs_data[key] = value
 
         delattr(self, "_preserved_text_values")
+        self._sync_scroll_region()
 
     def _insert_dynamic_buttons_if_needed(self, button_type):
         cat = state.selected_buttons.get("Category")
@@ -446,6 +471,43 @@ class ListingScreen(tk.Frame):
             )
             # For measurements, don't expand - use fixed width
             textbox.grid(row=self.row_index, column=1, sticky="w", padx=10, pady=6)
+        elif label == "Bought For Price":
+            row = tk.Frame(parent, bg=self.BG_COLOR)
+            row.grid(row=self.row_index, column=1, sticky="ew", padx=10, pady=6)
+            parent.grid_columnconfigure(1, weight=1)
+            row.grid_columnconfigure(0, weight=1)
+
+            textbox = tk.Text(
+                row,
+                height=2,
+                font=(self.FONT_FAMILY, 11),
+                wrap="word",
+                bd=1,
+                relief="solid",
+            )
+            textbox.grid(row=0, column=0, sticky="ew")
+
+            discount_frame = tk.Frame(row, bg=self.BG_COLOR)
+            discount_frame.grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+            self._discount_buttons = {}
+            for pct in (20, 25):
+                btn = tk.Button(
+                    discount_frame,
+                    text=f"−{pct}%",
+                    font=(self.FONT_FAMILY, 10, "bold"),
+                    bg=self.BUTTON_COLOR,
+                    fg=self.TEXT_COLOR,
+                    relief="solid",
+                    bd=1,
+                    padx=10,
+                    pady=4,
+                    cursor="hand2",
+                    command=lambda p=pct: self.apply_bought_for_discount(p),
+                )
+                btn.pack(side="left", padx=(0, 6))
+                self._discount_buttons[pct] = btn
+            self._refresh_discount_button_styles()
         else:
             textbox = tk.Text(
                 parent,
@@ -466,6 +528,69 @@ class ListingScreen(tk.Frame):
         textbox.bind("<Tab>", lambda event, tb=textbox: focus_next_widget(state.textbox_dict, event, tb))
 
         self.row_index += 1
+
+    def _parse_price(self, raw: str) -> float | None:
+        text = (raw or "").strip().replace("$", "").replace(",", "")
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    def _format_price(self, value: float) -> str:
+        if value == int(value):
+            return str(int(value))
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+
+    def _refresh_discount_button_styles(self):
+        for pct, btn in list(self._discount_buttons.items()):
+            if not btn.winfo_exists():
+                continue
+            selected = self._bought_for_discount == pct
+            btn.config(
+                bg=self.SELECTED_BUTTON_COLOR if selected else self.BUTTON_COLOR,
+                relief="solid",
+                bd=1,
+            )
+
+    def apply_bought_for_discount(self, percent: int):
+        textbox = state.textbox_dict.get("Bought For Price")
+        if textbox is None or not textbox.winfo_exists():
+            return
+
+        current = self._parse_price(textbox.get("1.0", "end-1c"))
+        if current is None:
+            messagebox.showwarning(
+                "Bought For Price",
+                "Enter a Bought For Price first, then choose a discount.",
+            )
+            return
+
+        # Toggle off restores the pre-discount amount.
+        if self._bought_for_discount == percent and self._bought_for_original is not None:
+            restored = self._bought_for_original
+            self._bought_for_discount = None
+            self._bought_for_original = None
+            formatted = self._format_price(restored)
+            textbox.delete("1.0", "end")
+            textbox.insert("1.0", formatted)
+            state.text_inputs_data["Bought For Price"] = formatted
+            self._refresh_discount_button_styles()
+            return
+
+        # Apply from the original sticker price so switching 20% ↔ 25% is clean.
+        if self._bought_for_original is None:
+            self._bought_for_original = current
+        original = self._bought_for_original
+        discounted = round(original * (1 - percent / 100.0), 2)
+        self._bought_for_discount = percent
+
+        formatted = self._format_price(discounted)
+        textbox.delete("1.0", "end")
+        textbox.insert("1.0", formatted)
+        state.text_inputs_data["Bought For Price"] = formatted
+        self._refresh_discount_button_styles()
 
     def _create_button_group(self, parent, category):
         if category not in options:
@@ -657,7 +782,7 @@ class ListingScreen(tk.Frame):
             self.photos_frame,
             text=(
                 "Drag photos here or use Add photos. "
-                "Vinted uses add/drop order (max 20). "
+                "Vinted uploads in reverse add/drop order (max 20). "
                 "Click a photo to mark it for Depop — check order is Depop upload order (max 8)."
             ),
             font=(self.FONT_FAMILY, 9),
@@ -683,13 +808,14 @@ class ListingScreen(tk.Frame):
         self._enable_photo_drag_drop()
         self.refresh_photos_grid()
 
-    def _enable_photo_drag_drop(self):
+    def _enable_photo_drag_drop(self, widgets=None):
         """Accept Explorer file drops on the Photos section."""
-        for widget in (
+        targets = widgets or (
             self.photos_frame,
             self.photos_drop_hint,
             self.photos_grid,
-        ):
+        )
+        for widget in targets:
             try:
                 widget.drop_target_register(DND_FILES)
                 widget.dnd_bind("<<Drop>>", self._on_photos_dropped)
@@ -901,8 +1027,17 @@ class ListingScreen(tk.Frame):
         self._update_photos_status()
 
     def refresh_photos_grid(self):
-        for child in self.photos_grid.winfo_children():
-            child.destroy()
+        # Recreate the grid frame so Tk releases the expanded height after
+        # clearing photos (destroying children alone often leaves empty space).
+        try:
+            self.photos_grid.destroy()
+        except tk.TclError:
+            pass
+
+        self.photos_grid = tk.Frame(self.photos_frame, bg=self.BG_COLOR)
+        self.photos_grid.pack(fill="x")
+        self._enable_photo_drag_drop(widgets=(self.photos_grid,))
+
         self._photo_images.clear()
         self._photo_thumb_buttons = []
 
@@ -973,6 +1108,7 @@ class ListingScreen(tk.Frame):
             ).pack()
 
         self._update_photos_status()
+        self._sync_scroll_region()
 
     # ----------------------------
     # SUBMIT / RESET
@@ -1062,6 +1198,9 @@ class ListingScreen(tk.Frame):
         state.listing_photos.clear()
         self._photo_base_cache.clear()
         self._photo_tk_cache.clear()
+        self._bought_for_original = None
+        self._bought_for_discount = None
+        self._discount_buttons = {}
 
         for textbox in list(state.textbox_dict.values()):
             if textbox.winfo_exists():
@@ -1070,6 +1209,7 @@ class ListingScreen(tk.Frame):
         self.update_all_buttons()
         self.build_form()
         self.refresh_photos_grid()
+        self._sync_scroll_region()
         print("Form reset complete")
 
     def add_measurements(self):

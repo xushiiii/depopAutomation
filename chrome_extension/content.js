@@ -229,6 +229,29 @@
     return null;
   }
 
+  function isVisible(element) {
+    if (!element || !element.isConnected) {
+      return false;
+    }
+    const style = window.getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return false;
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function queryFirstVisible(selectors) {
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (isVisible(element)) {
+          return element;
+        }
+      }
+    }
+    return null;
+  }
+
   async function waitFor(selectors, timeoutMs = 8000) {
     const selectorList = Array.isArray(selectors) ? selectors : [selectors];
     const deadline = Date.now() + timeoutMs;
@@ -385,30 +408,56 @@
 
   const CATEGORY_INPUT_SELECTORS = [
     'input[data-testid="catalog-select-dropdown-input"]',
-    'input[data-testid*="catalog-select"]',
+    '[data-testid="catalog-select-dropdown-input"] input',
+    '[data-testid*="catalog-select"] input[readonly]',
+    '[data-testid*="catalog-select"] input',
     "input#category",
     'input[name="category"]',
     'input[placeholder*="Category"]',
     'input[placeholder*="category"]',
   ];
 
-  const CATEGORY_OPEN_SELECTORS = [
-    '[data-testid="catalog-select-dropdown-content"]',
-    '[data-testid*="catalog-select-dropdown"]',
-    '[data-testid*="catalog-dropdown"]',
+  const CATEGORY_PANEL_SELECTORS = [
     "#catalog-search-input",
     '[data-testid="catalog-search--input"]',
-    '[data-testid*="catalog-search"]',
-    '[id^="catalog-suggestion-"]',
-    '[id^="catalog-"][role="button"]',
-    '[data-testid^="catalog-option-"]',
-    "#catalog-5",
-    "#catalog-1904",
-    '[class*="Cell__clickable"][id^="catalog-"]',
+    '[data-testid="catalog-select-dropdown-content"]',
+    '[class*="dropdown__content"] #catalog-search-input',
   ];
 
   function categoryPanelIsOpen() {
-    return Boolean(queryFirst(CATEGORY_OPEN_SELECTORS));
+    return Boolean(queryFirstVisible(CATEGORY_PANEL_SELECTORS));
+  }
+
+  function findCategoryTrigger() {
+    const byTestId = queryFirstVisible(CATEGORY_INPUT_SELECTORS);
+    if (byTestId) {
+      return byTestId;
+    }
+
+    const title = findFieldTitle("Category");
+    if (title) {
+      const container = title.closest(
+        '.web_ui__Cell__cell, .c-input, label, [class*="Input"], li',
+      );
+      const input = container?.querySelector(
+        'input[readonly], input.c-input__value, .web_ui__Input__value, input',
+      );
+      if (input && isVisible(input)) {
+        return input;
+      }
+      if (container && isVisible(container)) {
+        return container;
+      }
+    }
+
+    const labeledCell = [...document.querySelectorAll(".web_ui__Cell__title, .c-input__title")]
+      .find((node) => (node.textContent || "").trim() === "Category")
+      ?.closest(".web_ui__Cell__cell, .web_ui__Cell__clickable");
+    if (labeledCell && isVisible(labeledCell)) {
+      return labeledCell;
+    }
+
+    return null;
   }
 
   const CATALOG_STEP_LABELS = {
@@ -446,26 +495,35 @@
       `[id="${stepId}"]`,
       `[data-testid="${stepId}"]`,
       `[data-testid="catalog-option-${stepId}"]`,
-      `[id*="${stepId}"]`,
     ];
-    const bySelector = queryFirst(selectors);
+    const bySelector = queryFirstVisible(selectors);
     if (bySelector) {
       return bySelector;
     }
 
     const labels = CATALOG_STEP_LABELS[stepId] || [];
+    const panelRoot =
+      queryFirstVisible(CATEGORY_PANEL_SELECTORS)?.closest(
+        '[class*="dropdown__content"], [data-testid*="catalog-select-dropdown"]',
+      ) || document;
     const candidates = [
-      ...document.querySelectorAll(
-        '[data-testid="catalog-select-dropdown-content"] [role="button"], [data-testid="catalog-select-dropdown-content"] [role="option"], [data-testid="catalog-select-dropdown-content"] .web_ui__Cell__clickable, [data-testid*="catalog"] [role="button"], [data-testid*="catalog"] [role="option"], #catalog-search-input ~ * [role="button"], [id^="catalog-"], [class*="Cell__clickable"]',
+      ...panelRoot.querySelectorAll(
+        '[role="button"], [role="option"], [role="radio"], .web_ui__Cell__clickable, [class*="Cell__clickable"], [id^="catalog-"]',
       ),
-    ];
+    ].filter(isVisible);
 
     for (const label of labels) {
       const wanted = label.toLowerCase();
       const match = candidates.find((node) => {
-        const text = (node.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const title = (
+          node.querySelector(".web_ui__Cell__title, [class*='Cell__title']")
+            ?.textContent || node.textContent || ""
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
         const aria = (node.getAttribute("aria-label") || "").trim().toLowerCase();
-        return text === wanted || aria === wanted || text.startsWith(wanted);
+        return title === wanted || aria === wanted || title.startsWith(`${wanted} `);
       });
       if (match) {
         return match;
@@ -503,27 +561,47 @@
   }
 
   function getSuggestedCatalogCells() {
-    const nodes = [
-      ...document.querySelectorAll(
-        '[id^="catalog-suggestion-"], [data-testid^="catalog-suggestion-"], [data-testid*="catalog-suggestion"]',
-      ),
-    ];
-    return nodes.filter((node) => {
-      if (node.getAttribute("aria-disabled") === "true") {
-        return false;
+    const panelRoot =
+      queryFirstVisible(CATEGORY_PANEL_SELECTORS)?.closest(
+        '[class*="dropdown__content"], [data-testid*="catalog-select-dropdown"]',
+      ) || document;
+    const suggestionGroup = panelRoot.querySelector(
+      '[aria-labelledby="catalog-suggestions-label"]',
+    );
+    if (suggestionGroup) {
+      const grouped = [
+        ...suggestionGroup.querySelectorAll(
+          '[id^="catalog-suggestion-"]:not(#catalog-suggestions-label)',
+        ),
+      ].filter((node) => isSuggestedCatalogCell(node) && isVisible(node));
+      if (grouped.length) {
+        return grouped;
       }
-      const text = (node.textContent || "").replace(/\s+/g, " ").trim();
-      if (!text) {
-        return false;
-      }
-      return (
-        node.getAttribute("role") === "button" ||
-        node.matches(
-          'button, [role="option"], .web_ui__Cell__clickable, [class*="Cell__clickable"]',
-        ) ||
-        Boolean(node.closest('[class*="Cell__clickable"], [role="button"]'))
-      );
-    });
+    }
+
+    return [...panelRoot.querySelectorAll('[id^="catalog-suggestion-"]')].filter(
+      (node) =>
+        node.id !== "catalog-suggestions-label" &&
+        isSuggestedCatalogCell(node) &&
+        isVisible(node),
+    );
+  }
+
+  function isSuggestedCatalogCell(node) {
+    if (!node || node.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
+    const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+    if (!text || text === "Suggested") {
+      return false;
+    }
+    return (
+      node.getAttribute("role") === "radio" ||
+      node.getAttribute("role") === "button" ||
+      node.matches(
+        'button, [role="option"], .web_ui__Cell__clickable, [class*="Cell__clickable"]',
+      )
+    );
   }
 
   async function waitForSuggestedCatalogCells(timeoutMs = 10000) {
@@ -540,24 +618,31 @@
   }
 
   async function openCategoryDropdown() {
-    const input = await waitFor(CATEGORY_INPUT_SELECTORS, 12000);
-    input.scrollIntoView({ block: "center", behavior: "instant" });
+    const trigger = findCategoryTrigger();
+    if (!trigger) {
+      throw new Error(
+        "Could not find the Vinted Category field. Open /items/new and try again.",
+      );
+    }
+
+    trigger.scrollIntoView({ block: "center", behavior: "instant" });
     await sleep(120);
 
     if (categoryPanelIsOpen()) {
-      return input;
+      return document.querySelector("#catalog-search-input") || trigger;
     }
 
     const clickTargets = [
-      input,
-      input.closest('[class*="Cell"], [class*="Input"], label, button') || null,
-      document.querySelector(
-        '[data-testid*="catalog-select"] button, [aria-controls*="catalog"]',
+      trigger,
+      trigger.closest(
+        '.web_ui__Cell__clickable, .web_ui__Cell__cell, [class*="Cell__cell"], label, button',
       ),
-    ].filter(Boolean);
+      document.querySelector('[data-testid*="catalog-select"]'),
+      document.querySelector('[aria-controls*="catalog"]'),
+    ].filter((node) => node && isVisible(node));
 
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const target = clickTargets[attempt % clickTargets.length];
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const target = clickTargets[attempt % clickTargets.length] || trigger;
       try {
         await trustedClick(target);
       } catch (_error) {
@@ -566,13 +651,27 @@
       await sleep(350 + attempt * 200);
 
       if (categoryPanelIsOpen()) {
-        await sleep(200);
-        return input;
+        await sleep(300);
+        return document.querySelector("#catalog-search-input") || trigger;
       }
 
       try {
-        input.focus();
-        input.dispatchEvent(
+        trigger.focus?.();
+        trigger.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            bubbles: true,
+          }),
+        );
+        trigger.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: " ",
+            code: "Space",
+            bubbles: true,
+          }),
+        );
+        trigger.dispatchEvent(
           new KeyboardEvent("keydown", {
             key: "ArrowDown",
             code: "ArrowDown",
@@ -584,12 +683,12 @@
       }
       await sleep(250);
       if (categoryPanelIsOpen()) {
-        return input;
+        return document.querySelector("#catalog-search-input") || trigger;
       }
     }
 
     throw new Error(
-      "Timed out opening Vinted Category panel (no catalog options or suggestions appeared).",
+      "Timed out opening Vinted Category panel (category dropdown never became visible).",
     );
   }
 
@@ -621,14 +720,16 @@
   }
 
   async function selectCategory(path, { preferMapped = false } = {}) {
-    // Photo-based Suggested categories only appear when uploads succeed.
-    // If photos failed/glitched, skip the long suggestion wait and use the map.
+    // Suggested categories live inside the category dropdown — open it first.
     let suggested = null;
     if (!preferMapped) {
-      suggested = await selectFirstSuggestedCategory(3000);
+      if (!categoryPanelIsOpen()) {
+        await openCategoryDropdown();
+      }
+      suggested = await selectFirstSuggestedCategory(8000);
       if (!suggested) {
         await openCategoryDropdown();
-        suggested = await selectFirstSuggestedCategory(4000);
+        suggested = await selectFirstSuggestedCategory(10000);
       }
     }
 
@@ -1262,20 +1363,72 @@
     throw new Error("Timed out waiting for a blank Vinted sell form.");
   }
 
-  async function waitForPhotoThumbnails(expectedCount, timeoutMs = 45000) {
+  function countUploadedPhotoThumbnails() {
+    const selectors = [
+      '#photos img[src], #photos img[srcset]',
+      '[data-testid="media-upload"] img[src], [data-testid="media-upload"] img[srcset]',
+      '[class*="media-select"] img[src], [class*="media-select"] img[srcset]',
+    ];
+    let max = 0;
+    for (const selector of selectors) {
+      max = Math.max(max, document.querySelectorAll(selector).length);
+    }
+    return max;
+  }
+
+  async function ensurePhotoFileInput(timeoutMs = 25000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const images = document.querySelectorAll(
-        '#photos img, [class*="media-select"] img, [class*="Image"] img',
-      );
-      if (images.length >= Math.min(expectedCount, 1)) {
-        await sleep(1500);
-        return images.length;
+      const input =
+        document.querySelector('input[data-testid="add-photos-input"]') ||
+        document.querySelector("#photos input[type='file']") ||
+        document.querySelector('[data-testid="media-upload"] input[type="file"]') ||
+        document.querySelector('[class*="media-select"] input[type="file"]') ||
+        document.querySelector('input[type="file"][accept*="image"]') ||
+        document.querySelector('input[type="file"][multiple]') ||
+        document.querySelector('input[type="file"]');
+      if (input) {
+        return input;
       }
-      await sleep(300);
+
+      const uploadButton = [...document.querySelectorAll("button")].find((btn) =>
+        /upload photos|add photos/i.test(btn.textContent || ""),
+      );
+      if (uploadButton) {
+        uploadButton.click();
+      }
+      await sleep(400);
     }
+    return null;
+  }
+
+  async function waitForPhotoThumbnails(
+    expectedCount,
+    baselineCount = 0,
+    timeoutMs = 90000,
+  ) {
+    const targetCount = baselineCount + expectedCount;
+    const deadline = Date.now() + timeoutMs;
+    let stableReads = 0;
+
+    while (Date.now() < deadline) {
+      const visible = countUploadedPhotoThumbnails();
+      if (visible >= targetCount) {
+        stableReads += 1;
+        // Require two consecutive reads so we don't race Vinted's UI.
+        if (stableReads >= 2) {
+          await sleep(1200);
+          return visible;
+        }
+      } else {
+        stableReads = 0;
+      }
+      await sleep(400);
+    }
+
+    const visible = countUploadedPhotoThumbnails();
     throw new Error(
-      "Photos were sent to the file input, but Vinted never showed thumbnails.",
+      `Photos were sent to the file input, but Vinted only showed ${visible}/${targetCount} thumbnail(s) in the upload area.`,
     );
   }
 
@@ -1303,7 +1456,7 @@
     const photos = listing.photos || [];
     if (!photos.length) {
       console.warn(
-        "[Listing Helper] No Vinted photos on this draft — add photos in the form first.",
+        "[Listing Helper] No Vinted photos on this draft — add photos in the Python app before submitting.",
       );
       return { ok: false, reason: "no-photos" };
     }
@@ -1317,36 +1470,23 @@
     }
 
     photoUploadPromise = (async () => {
-      const deadline = Date.now() + 15000;
-      while (Date.now() < deadline) {
-        const input =
-          document.querySelector('input[data-testid="add-photos-input"]') ||
-          document.querySelector("#photos input[type='file']") ||
-          document.querySelector('[data-testid="media-upload"] input[type="file"]') ||
-          document.querySelector('[class*="media-select"] input[type="file"]') ||
-          document.querySelector('input[type="file"][accept*="image"]') ||
-          document.querySelector('input[type="file"]');
-        const uploadButton = [...document.querySelectorAll("button")].find((btn) =>
-          /upload photos/i.test(btn.textContent || ""),
-        );
-        if (input || uploadButton) {
-          break;
-        }
-        await sleep(200);
-      }
-
-      const existing = document.querySelectorAll(
-        '#photos img, [class*="media-select"] img',
-      ).length;
-      if (existing >= photos.length) {
+      const baselineCount = countUploadedPhotoThumbnails();
+      if (baselineCount >= photos.length) {
         console.log(
-          `[Listing Helper] Photos already present (${existing}); skipping upload.`,
+          `[Listing Helper] Photos already present in upload area (${baselineCount}); skipping upload.`,
         );
         await setPhotoStatus("", { done: true });
-        return { ok: true, skipped: true };
+        return { ok: true, skipped: true, count: baselineCount };
       }
 
-      await setPhotoStatus("Vinted: starting photo upload…");
+      await setPhotoStatus("Vinted: preparing photo upload…");
+      const input = await ensurePhotoFileInput();
+      if (!input) {
+        await setPhotoStatus("Vinted: photo upload input not found", { error: true });
+        return { ok: false, reason: "no-input" };
+      }
+
+      await setPhotoStatus(`Vinted: uploading ${photos.length} photo${photos.length === 1 ? "" : "s"}…`);
       const response = await chrome.runtime.sendMessage({
         type: "UPLOAD_VINTED_PHOTOS",
         listingId: listing.id,
@@ -1361,7 +1501,8 @@
         `Vinted: waiting for thumbnails (${photos.length} photo${photos.length === 1 ? "" : "s"})…`,
       );
       try {
-        await waitForPhotoThumbnails(photos.length);
+        const count = await waitForPhotoThumbnails(photos.length, baselineCount);
+        console.log(`[Listing Helper] Vinted photo thumbnails ready: ${count}`);
       } catch (error) {
         if (vintedPhotoSizeErrorVisible()) {
           await setPhotoStatus("Vinted: photo too large (compression failed)", {
@@ -1380,7 +1521,7 @@
       await setPhotoStatus(`Vinted: ${photos.length} photos ready`);
       await sleep(800);
       await setPhotoStatus("", { done: true });
-      return { ok: true };
+      return { ok: true, count: countUploadedPhotoThumbnails() };
     })().finally(() => {
       photoUploadPromise = null;
     });
@@ -1430,6 +1571,12 @@
       steps.push(`photos (${listing.photos.length})`);
     } else if (photoResult?.reason) {
       steps.push(`photos (failed: ${photoResult.reason})`);
+      if (listing.photos.length) {
+        throw new Error(
+          `Vinted photo upload failed (${photoResult.reason}). ` +
+            "Title and category are skipped until photos upload successfully.",
+        );
+      }
       console.warn(
         "[Listing Helper] Vinted photos not ready — category will use mapped path, not AI suggestions.",
       );

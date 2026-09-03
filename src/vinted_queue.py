@@ -41,6 +41,26 @@ def _as_list(value) -> list[str]:
     return [str(value).strip()]
 
 
+def normalize_vinted_size(value, *, category: str = "") -> str:
+    """Vinted pants use W33 — not Depop's 33\" waist format."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = re.sub(
+        r'["\u2033\u201d]|\s*in(?:ches)?\.?\s*$',
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    if re.fullmatch(r"[A-Za-z]+", text):
+        return text.upper() if len(text) <= 3 else text
+    if str(category or "").strip().lower() == "bottoms":
+        match = re.search(r"\d+(?:\.\d+)?", text.replace(",", ""))
+        if match:
+            return f"W{match.group(0)}"
+    return text.upper() if text else text
+
+
 def _normalize_measurement(value) -> str:
     """Vinted measurement inputs expect a bare number (e.g. 24), not 24\"."""
     text = str(value or "").strip()
@@ -143,7 +163,10 @@ def build_vinted_payload(
         "types": _as_list(selected_buttons.get("Type")),
         "fits": _as_list(selected_buttons.get("Fit")),
         "brand": str(text_input.get("Brand") or "").strip(),
-        "size": str(text_input.get("Size") or "").strip(),
+        "size": normalize_vinted_size(
+            text_input.get("Size"),
+            category=category,
+        ),
         "measurements": {
             "shoulderWidth": _normalize_measurement(text_input.get("Pit-to-pit")),
             "length": _normalize_measurement(text_input.get("Top-to-bottom")),
