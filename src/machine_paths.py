@@ -29,7 +29,12 @@ _DESKTOP = MachinePaths(
     edge_profile_dir="Default",
     edge_automation_user_data_dir=r"C:\Users\Taylor Xu\EdgeAutomationProfile",
     edge_driver_path=r"C:\Users\Taylor Xu\Downloads\edgedriver_win64\msedgedriver.exe",
-    service_account_file=r"C:\Users\Taylor Xu\Downloads\resellingautomation-1044349da8d8.json",
+    # Keep a repo copy under misc/ so Downloads deletions don't break Sheets.
+    service_account_file=str(
+        Path(__file__).resolve().parent.parent
+        / "misc"
+        / "resellingautomation-595838396e4a.json"
+    ),
     depop_csv_path=Path(r"C:\Users\Taylor Xu\Downloads") / DEPOP_CSV_FILENAME,
     depop_earnings_log_dir=Path(r"C:\Users\Taylor Xu\OneDrive\Desktop\depop_earnings"),
     ebay_earnings_log_dir=Path(r"C:\Users\Taylor Xu\OneDrive\Desktop\ebay_earnings"),

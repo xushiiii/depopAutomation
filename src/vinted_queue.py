@@ -19,6 +19,7 @@ from src import depop_queue
 from src import facebook_queue
 from src.depop_automation.csv_upload import adjusted_marketplace_price
 from src.depop_automation.description_writer import compose_listing_description
+from src.queue_store import load_queue, save_queue
 
 
 HOST = "127.0.0.1"
@@ -28,8 +29,12 @@ PORT = 8765
 VINTED_MAX_PHOTO_BYTES = int(6.5 * 1024 * 1024)
 VINTED_MAX_PHOTO_DIM = 2048
 
-_vinted_queue: deque[dict] = deque()
+_vinted_queue: deque[dict] = deque(load_queue("vinted"))
 _vinted_lock = threading.Lock()
+
+
+def _save_vinted_locked() -> None:
+    save_queue("vinted", list(_vinted_queue))
 _server: ThreadingHTTPServer | None = None
 
 
@@ -62,12 +67,17 @@ def normalize_vinted_size(value, *, category: str = "") -> str:
 
 
 def _normalize_measurement(value) -> str:
-    """Vinted measurement inputs expect a bare number (e.g. 24), not 24\"."""
+    """Vinted measurement inputs are whole inches (23.5 -> 24, half up)."""
     text = str(value or "").strip()
     if not text:
         return ""
     match = re.search(r"\d+(?:\.\d+)?", text.replace(",", ""))
-    return match.group(0) if match else ""
+    if not match:
+        return ""
+    number = float(match.group(0))
+    # Half up, same rule for every measurement field.
+    rounded = int(number + 0.5) if number >= 0 else int(number - 0.5)
+    return str(rounded)
 
 
 def prepare_vinted_photo_bytes(file_path: Path) -> tuple[bytes, str]:
@@ -139,8 +149,6 @@ def build_vinted_payload(
     subcategory = str(selected_buttons.get("Subcategory") or "").strip()
     gender = str(selected_buttons.get("Gender") or "").strip()
 
-    if gender and gender not in {"Male", "Men"}:
-        raise ValueError("Vinted batching currently supports men's listings only.")
     if not category or not subcategory:
         raise ValueError("Select a Category and Subcategory before queuing Vinted.")
 
@@ -158,6 +166,7 @@ def build_vinted_payload(
         "price": adjusted_marketplace_price(
             text_input.get("Listing Price"), keep_fraction=0.90
         ),
+        "gender": gender,
         "category": category,
         "subcategory": subcategory,
         "types": _as_list(selected_buttons.get("Type")),
@@ -188,9 +197,10 @@ def enqueue_vinted_draft(
     with _vinted_lock:
         _vinted_queue.append(payload)
         queued = len(_vinted_queue)
+        _save_vinted_locked()
     print(
         f"[Vinted] Queued draft {payload['id'][:8]} "
-        f"({payload['category']} / {payload['subcategory']}); "
+        f"({payload['gender'] or 'Male'} / {payload['category']} / {payload['subcategory']}); "
         f"price ${payload['price']} (90% of eBay, rounded up); "
         f"{len(payload['photos'])} photos; {queued} waiting."
     )
@@ -220,7 +230,16 @@ def _vinted_complete(item_id: str) -> bool:
         if not _vinted_queue or _vinted_queue[0].get("id") != item_id:
             return False
         _vinted_queue.popleft()
+        _save_vinted_locked()
         return True
+
+
+def _vinted_clear() -> int:
+    with _vinted_lock:
+        cleared = len(_vinted_queue)
+        _vinted_queue.clear()
+        _save_vinted_locked()
+        return cleared
 
 
 def _vinted_count() -> int:
@@ -378,6 +397,32 @@ class _QueueHandler(BaseHTTPRequestHandler):
                 self._send_json(409, {"error": "Queue head did not match item id"})
                 return
             self._send_json(200, {"ok": True, "queued": facebook_queue.count()})
+            return
+
+        if self.path == "/vinted/clear":
+            cleared = _vinted_clear()
+            self._send_json(200, {"ok": True, "cleared": cleared, "queued": _vinted_count()})
+            return
+
+        if self.path == "/depop/clear":
+            cleared = depop_queue.clear()
+            self._send_json(200, {"ok": True, "cleared": cleared, "queued": depop_queue.count()})
+            return
+
+        if self.path == "/facebook/clear":
+            cleared = facebook_queue.clear()
+            self._send_json(
+                200, {"ok": True, "cleared": cleared, "queued": facebook_queue.count()}
+            )
+            return
+
+        if self.path == "/queues/clear":
+            cleared = {
+                "depop": depop_queue.clear(),
+                "facebook": facebook_queue.clear(),
+                "vinted": _vinted_clear(),
+            }
+            self._send_json(200, {"ok": True, "cleared": cleared})
             return
 
         self._send_json(404, {"error": "Not found"})

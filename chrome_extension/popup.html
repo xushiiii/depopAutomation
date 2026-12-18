@@ -32,6 +32,18 @@
       button.secondary:hover {
         background: #333;
       }
+      button.pause {
+        background: #b45309;
+      }
+      button.pause:hover {
+        background: #92400e;
+      }
+      button.pause.resuming {
+        background: #15803d;
+      }
+      button.pause.resuming:hover {
+        background: #166534;
+      }
       button.depop {
         background: #ff2300;
       }
@@ -76,8 +88,18 @@
     <button id="process-vinted-queue" type="button">
       Process queued Vinted drafts
     </button>
-    <button id="fill-listing" type="button">Fill test listing</button>
-    <button id="fill-title" class="secondary" type="button">Fill title / description only</button>
+    <button id="pause-queues" class="pause" type="button">
+      Pause automation
+    </button>
+    <button id="skip-depop" class="secondary" type="button">
+      Skip current Depop draft
+    </button>
+    <button id="skip-vinted" class="secondary" type="button">
+      Skip current Vinted draft
+    </button>
+    <button id="clear-queues" class="secondary" type="button">
+      Clear all queues
+    </button>
     <p id="status" role="status"></p>
     <script src="popup.js"></script>
   </body>

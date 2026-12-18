@@ -1,4 +1,5 @@
 # src/screens/listing.py
+import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -68,6 +69,7 @@ class ListingScreen(tk.Frame):
         self.ebay_enabled = tk.BooleanVar(master=controller, value=False)
         self.facebook_enabled = tk.BooleanVar(master=controller, value=False)
         self.vinted_enabled = tk.BooleanVar(master=controller, value=False)
+        self.depop_enabled = tk.BooleanVar(master=controller, value=True)
         self.sheets_enabled = tk.BooleanVar(master=controller, value=True)
         self._photo_images: list[ImageTk.PhotoImage] = []
         self._photo_base_cache: dict[str, Image.Image] = {}
@@ -125,6 +127,7 @@ class ListingScreen(tk.Frame):
 
         # Mouse wheel
         self.controller.bind_all("<MouseWheel>", self._on_mouse_wheel)
+        self.controller.bind_all("<FocusIn>", self._scroll_focused_widget_into_view)
 
         self.main_frame = tk.Frame(self.scrollable_frame, bg=self.BG_COLOR)
         self.main_frame.pack(fill="x", pady=10)
@@ -149,6 +152,12 @@ class ListingScreen(tk.Frame):
             variable=self.sheets_enabled,
             **cb_kw,
         )
+        self.depop_checkbox = tk.Checkbutton(
+            self.checkbox_frame,
+            text="Draft on Depop?",
+            variable=self.depop_enabled,
+            **cb_kw,
+        )
         self.ebay_checkbox = tk.Checkbutton(
             self.checkbox_frame,
             text="Draft on Ebay?",
@@ -170,7 +179,8 @@ class ListingScreen(tk.Frame):
         )
 
         self.sheets_checkbox.grid(row=0, column=0, sticky="w", padx=(0, 16), pady=2)
-        self.ebay_checkbox.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
+        self.depop_checkbox.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
+        self.ebay_checkbox.grid(row=0, column=2, sticky="w", padx=0, pady=2)
         self.facebook_checkbox.grid(row=1, column=0, sticky="w", padx=(0, 16), pady=2)
         self.vinted_checkbox.grid(row=1, column=1, sticky="w", padx=0, pady=2)
 
@@ -225,6 +235,50 @@ class ListingScreen(tk.Frame):
             self.canvas.configure(scrollregion=bbox)
         else:
             self.canvas.configure(scrollregion=(0, 0, 0, 0))
+
+    def _scroll_form_to_top(self):
+        """Jump the listing form back to the top after submit/reset."""
+        self._sync_scroll_region()
+        self.canvas.yview_moveto(0)
+        # Layout can settle one tick later after rebuild; scroll again then.
+        self.after_idle(lambda: self.canvas.yview_moveto(0))
+
+    def _scroll_focused_widget_into_view(self, event):
+        """Keep the Tab target on screen when it lands outside the canvas."""
+        widget = event.widget
+        frame = self.scrollable_frame
+        node = widget
+        inside = False
+        while node is not None:
+            if node == frame:
+                inside = True
+                break
+            node = getattr(node, "master", None)
+        if not inside:
+            return
+
+        self.update_idletasks()
+        content_height = frame.winfo_height()
+        view_height = self.canvas.winfo_height()
+        if content_height <= view_height or content_height <= 1 or view_height <= 1:
+            return
+
+        y = widget.winfo_rooty() - frame.winfo_rooty()
+        widget_height = max(widget.winfo_height(), 1)
+        top = self.canvas.yview()[0] * content_height
+        bottom = top + view_height
+        pad = 20
+        visible_span = min(widget_height, max(1, view_height - 2 * pad))
+
+        if y >= top + pad and y + visible_span <= bottom - pad:
+            return
+
+        if y < top + pad:
+            target = y - pad
+        else:
+            target = y + visible_span - view_height + pad
+
+        self.canvas.yview_moveto(min(1, max(0, target / content_height)))
 
     def on_text_change(self, label_name: str, textbox: tk.Text):
         state.text_inputs_data[label_name] = textbox.get("1.0", "end-1c").strip()
@@ -782,7 +836,7 @@ class ListingScreen(tk.Frame):
             self.photos_frame,
             text=(
                 "Drag photos here or use Add photos. "
-                "Vinted uploads in reverse add/drop order (max 20). "
+                "Vinted uploads in add/drop order (max 20). "
                 "Click a photo to mark it for Depop — check order is Depop upload order (max 8)."
             ),
             font=(self.FONT_FAMILY, 9),
@@ -832,7 +886,8 @@ class ListingScreen(tk.Frame):
 
     def _on_photos_dropped(self, event):
         paths = self._parse_dropped_paths(event.data or "")
-        self._ingest_photo_paths(paths)
+        # Explorer drops the first highlighted file, then the rest from the end.
+        self._ingest_photo_paths(self._chronological_photo_paths(paths))
         return event.action
 
     def _update_photos_status(self):
@@ -863,7 +918,31 @@ class ListingScreen(tk.Frame):
         )
         if not paths:
             return
-        self._ingest_photo_paths(paths)
+        self._ingest_photo_paths(self._chronological_photo_paths(paths))
+
+    @staticmethod
+    def _filename_order_key(path: str):
+        """IMG_8368 before IMG_8391, including mixed digit lengths."""
+        name = Path(path).name.lower()
+        return tuple(
+            int(part) if part.isdigit() else part
+            for part in re.split(r"(\d+)", name)
+            if part
+        )
+
+    @classmethod
+    def _chronological_photo_paths(cls, paths):
+        """Keep the first highlighted photo, then the rest in filename order.
+
+        Windows often returns that first file, then the other highlighted files
+        from the end backward. Filename order matches the camera sequence.
+        """
+        ordered = [str(path) for path in paths if str(path).strip()]
+        if len(ordered) < 2:
+            return ordered
+        first, *rest = ordered
+        rest.sort(key=cls._filename_order_key)
+        return [first, *rest]
 
     def _ingest_photo_paths(self, paths):
         if not paths:
@@ -1135,19 +1214,20 @@ class ListingScreen(tk.Frame):
         depop_photos = depop_photo_paths(photos)
         vinted_photos = vinted_photo_paths(photos)
 
-        try:
-            self.controller.create_depop_draft(
-                selected, text_input, photos=depop_photos
-            )
-        except Exception as e:
-            print(f"[Depop] Could not queue draft: {e}")
-            import traceback
-            traceback.print_exc()
-            messagebox.showerror(
-                "Depop Queue",
-                f"Could not queue this listing for Depop:\n\n{e}",
-            )
-            return
+        if self.depop_enabled.get():
+            try:
+                self.controller.create_depop_draft(
+                    selected, text_input, photos=depop_photos
+                )
+            except Exception as e:
+                print(f"[Depop] Could not queue draft: {e}")
+                import traceback
+                traceback.print_exc()
+                messagebox.showerror(
+                    "Depop Queue",
+                    f"Could not queue this listing for Depop:\n\n{e}",
+                )
+                return
 
         if self.facebook_enabled.get():
             try:
@@ -1209,7 +1289,7 @@ class ListingScreen(tk.Frame):
         self.update_all_buttons()
         self.build_form()
         self.refresh_photos_grid()
-        self._sync_scroll_region()
+        self._scroll_form_to_top()
         print("Form reset complete")
 
     def add_measurements(self):

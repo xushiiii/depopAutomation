@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Listing Helper",
-  "version": "0.8.17",
+  "version": "0.8.44",
   "description": "Listing draft helper for Depop, Facebook Marketplace, and Vinted.",
   "permissions": ["activeTab", "storage", "tabs", "scripting", "debugger"],
   "host_permissions": [

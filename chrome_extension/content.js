@@ -2,9 +2,11 @@
  * Runs only on Vinted's create-listing page.
  */
 (function () {
-  // After extension reload / reinjection, avoid stacking duplicate listeners
-  // (that was duplicating photo uploads).
-  if (window.__listingHelperVintedFullyInitialized) {
+  // After reinjection, avoid stacking duplicate listeners (that was
+  // duplicating photo uploads). A copy from an older extension version must
+  // not block the new one.
+  const EXTENSION_VERSION = chrome.runtime.getManifest().version;
+  if (window.__listingHelperVintedFullyInitialized === EXTENSION_VERSION) {
     console.log("[Listing Helper] Vinted script already initialized on", location.href);
     return;
   }
@@ -407,7 +409,7 @@
   }
 
   const CATEGORY_INPUT_SELECTORS = [
-    'input[data-testid="catalog-select-dropdown-input"]',
+    '[data-testid="catalog-select-dropdown-input"]',
     '[data-testid="catalog-select-dropdown-input"] input',
     '[data-testid*="catalog-select"] input[readonly]',
     '[data-testid*="catalog-select"] input',
@@ -707,6 +709,12 @@
     )
       .replace(/\s+/g, " ")
       .trim();
+    const fullText = (cell.innerText || cell.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (fullText && fullText !== title) {
+      console.log(`[Listing Helper] Vinted suggestion details: ${fullText}`);
+    }
     cell.scrollIntoView({ block: "center", behavior: "instant" });
     await sleep(80);
     try {
@@ -719,10 +727,31 @@
     return title;
   }
 
-  async function selectCategory(path, { preferMapped = false } = {}) {
+  function currentCategoryValue() {
+    const trigger = findCategoryTrigger();
+    if (!trigger) {
+      return "";
+    }
+    const value = fieldDisplayValue(trigger);
+    if (!value || /^(select|choose)\b/i.test(value) || /^category$/i.test(value)) {
+      return "";
+    }
+    return value;
+  }
+
+  async function selectCategory(path, { preferMapped = false, label = "" } = {}) {
+    // Vinted can autofill the category from the photos/title; keep it.
+    const autofilled = currentCategoryValue();
+    if (autofilled) {
+      console.log(`[Listing Helper] Vinted autofilled category: ${autofilled}`);
+      await waitForItemSpecifics(20000);
+      await sleep(400);
+      return `autofilled: ${autofilled}`;
+    }
+
     // Suggested categories live inside the category dropdown — open it first.
     let suggested = null;
-    if (!preferMapped) {
+    if (!preferMapped || !path) {
       if (!categoryPanelIsOpen()) {
         await openCategoryDropdown();
       }
@@ -731,6 +760,12 @@
         await openCategoryDropdown();
         suggested = await selectFirstSuggestedCategory(10000);
       }
+    }
+
+    if (!suggested && !path) {
+      throw new Error(
+        `Vinted didn't suggest a category, and there's no backup category path for ${label || "this listing"}. Set the category manually.`,
+      );
     }
 
     if (!suggested) {
@@ -748,20 +783,179 @@
     }
 
     // Brand / size / condition / color / material appear only after the leaf
-    // category is selected — wait until Brand is in the DOM before continuing.
-    await waitForFieldInput(
-      "Brand",
-      ['input[data-testid="brand-select-dropdown-input"]', "input#brand"],
-      20000,
-    );
+    // category is selected. Brand can render differently when Vinted
+    // autofills it, so any of these fields counts as ready.
+    await waitForItemSpecifics(20000);
     await sleep(400);
     return suggested || "mapped path";
+  }
+
+  // Older test ids stay as fallbacks in case Vinted serves either layout.
+  const SIZE_FIELD_SELECTORS = [
+    '[data-testid="category-size-single-grid-input"]',
+    '[data-testid="size-select-dropdown-input"]',
+    "input#size",
+  ];
+  const CONDITION_FIELD_SELECTORS = [
+    '[data-testid="category-condition-single-list-input"]',
+    '[data-testid="condition-select-dropdown-input"]',
+    "input#condition",
+  ];
+  const COLOR_FIELD_SELECTORS = [
+    '[data-testid="color-select-dropdown-input"]',
+    '[data-testid="category-color-multi-list-input"]',
+    "input#color",
+  ];
+  const MATERIAL_FIELD_SELECTORS = [
+    '[data-testid="category-material-multi-list-input"]',
+    '[data-testid="material-select-dropdown-input"]',
+    "input#material",
+  ];
+
+  const ITEM_SPECIFIC_FIELDS = [
+    ["Brand", ['[data-testid="brand-select-dropdown-input"]', "input#brand"]],
+    ["Size", SIZE_FIELD_SELECTORS],
+    [
+      "Condition",
+      CONDITION_FIELD_SELECTORS,
+    ],
+  ];
+
+  // The first <form> on Vinted is the header search bar, so search the page.
+  function sellFormRoot() {
+    const title = document.querySelector(
+      'input[data-testid="title--input"], input#title',
+    );
+    return title?.closest("form") || document.querySelector("main") || document.body;
+  }
+
+  function pageHasFieldLabel(label) {
+    const wanted = label.toLowerCase();
+    const root = sellFormRoot();
+    return [...root.querySelectorAll("label, span, p, div, h2, h3")].some(
+      (node) =>
+        node.childElementCount === 0 &&
+        (node.textContent || "").trim().toLowerCase() === wanted &&
+        isVisible(node),
+    );
+  }
+
+  function visibleFieldLabels() {
+    const root = sellFormRoot();
+    const labels = [
+      ...root.querySelectorAll(
+        '.c-input__title, .web_ui__Input__title, .web_ui__Cell__title, label, [class*="title" i], [class*="label" i]',
+      ),
+    ]
+      .filter((node) => isVisible(node))
+      .map((node) => (node.textContent || "").replace(/\s+/g, " ").trim())
+      .filter((text) => text && text.length <= 30);
+    return [...new Set(labels)].slice(0, 30);
+  }
+
+  function describeInput(input) {
+    if (!input) {
+      return "";
+    }
+    const attrs = ["id", "name", "data-testid", "placeholder", "aria-label"]
+      .map((name) => (input.getAttribute(name) ? `${name}=${input.getAttribute(name)}` : ""))
+      .filter(Boolean)
+      .join(" ");
+    return attrs || input.tagName.toLowerCase();
+  }
+
+  function visibleFormInputs() {
+    const root = sellFormRoot();
+    return [...root.querySelectorAll("input, textarea, [role='combobox']")]
+      .filter((node) => isVisible(node) && node.type !== "file" && node.type !== "hidden")
+      .map(describeInput)
+      .filter(Boolean)
+      .slice(0, 20);
+  }
+
+  async function waitForItemSpecifics(timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      for (const [label, selectors] of ITEM_SPECIFIC_FIELDS) {
+        if (
+          findFieldInput(label, selectors) ||
+          findFieldTitle(label) ||
+          pageHasFieldLabel(label)
+        ) {
+          return label;
+        }
+      }
+      await sleep(250);
+    }
+    throw new Error(
+      "Timed out waiting for Brand, Size, or Condition to appear after category selection. " +
+        `Category: "${currentCategoryValue() || "(empty)"}". ` +
+        `Field labels on page: ${visibleFieldLabels().join(" | ") || "(none)"}. ` +
+        `Inputs on page: ${visibleFormInputs().join(" | ") || "(none)"}.`,
+    );
   }
 
   function findFieldTitle(labelText) {
     return [...document.querySelectorAll(".c-input__title, .web_ui__Input__title")].find(
       (node) => node.textContent.trim() === labelText,
     );
+  }
+
+  function dropdownButtons() {
+    return [
+      ...document.querySelectorAll(
+        '[data-testid$="-select-dropdown-input"], [aria-haspopup="menu"], [aria-haspopup="listbox"], [aria-haspopup="dialog"]',
+      ),
+    ].filter((node) => isVisible(node) && !node.closest('[role="menu"], [role="dialog"]'));
+  }
+
+  // Find a dropdown by the label next to it: climb from each dropdown to the
+  // closest wrapper that holds only that dropdown, then look for the label.
+  function findDropdownByLabel(labelText) {
+    const wanted = labelText.trim().toLowerCase();
+
+    // Newer Vinted fields: <label for="..."> pointing at the dropdown button.
+    // Labels can carry extras like "Colors" or "Material (recommended)".
+    for (const label of document.querySelectorAll("label[for]")) {
+      const text = (label.textContent || "").trim().toLowerCase();
+      if (text === wanted || text.startsWith(wanted)) {
+        const target = document.getElementById(label.htmlFor);
+        if (target && isVisible(target)) {
+          return target;
+        }
+      }
+    }
+
+    const buttons = dropdownButtons();
+    for (const button of buttons) {
+      let node = button.parentElement;
+      for (let depth = 0; node && depth < 5; depth += 1) {
+        const dropdownsInside = buttons.filter((other) => node.contains(other)).length;
+        if (dropdownsInside > 1) {
+          break;
+        }
+        const label = [...node.querySelectorAll("label, span, p, div, legend, h3, h4")].find(
+          (candidate) =>
+            !button.contains(candidate) &&
+            candidate.childElementCount === 0 &&
+            (candidate.textContent || "").trim().toLowerCase() === wanted,
+        );
+        if (label) {
+          return button;
+        }
+        node = node.parentElement;
+      }
+    }
+    return null;
+  }
+
+  function describeDropdowns() {
+    return dropdownButtons()
+      .map((button) => {
+        const id = button.getAttribute("data-testid") || button.id || button.tagName.toLowerCase();
+        return `${id}="${fieldDisplayValue(button) || button.textContent.trim().slice(0, 30)}"`;
+      })
+      .join(" | ");
   }
 
   function findFieldInput(labelText, inputSelectors) {
@@ -771,15 +965,14 @@
     }
 
     const title = findFieldTitle(labelText);
-    if (!title) {
-      return null;
+    const legacy = title
+      ?.closest("label, .c-input, li")
+      ?.querySelector("input[readonly], input.c-input__value, .web_ui__Input__value");
+    if (legacy) {
+      return legacy;
     }
 
-    return (
-      title
-        .closest("label, .c-input, li")
-        ?.querySelector("input[readonly], input.c-input__value, .web_ui__Input__value") || null
-    );
+    return findDropdownByLabel(labelText);
   }
 
   async function waitForFieldInput(labelText, inputSelectors, timeoutMs = 15000) {
@@ -794,15 +987,22 @@
     }
 
     throw new Error(
-      `Timed out waiting for the ${labelText} field after category selection.`,
+      `Timed out waiting for the ${labelText} field after category selection. ` +
+        `Dropdowns on page: ${describeDropdowns() || "(none)"}.`,
     );
   }
 
   async function openFieldByLabel(labelText, inputSelectors, openContentSelectors) {
     // Item specifics (brand, size, etc.) only mount after category is chosen.
     const input = await waitForFieldInput(labelText, inputSelectors);
-    await clickElement(input);
-    await waitFor(openContentSelectors, 8000);
+    // Newer Vinted dropdowns ignore synthetic clicks.
+    await trustedClick(input).catch(() => clickElement(input));
+    try {
+      await waitFor(openContentSelectors, 8000);
+    } catch (error) {
+      logOpenMenus(labelText);
+      throw error;
+    }
   }
 
   function fillTitle(title) {
@@ -904,8 +1104,19 @@
     return input.value;
   }
 
+  const BRAND_SEARCH_SELECTORS = [
+    '[data-testid="brand-search--input"]',
+    "#brand-search-input",
+    'input[name="brand-search-input"]',
+  ];
+
   function getBrandCells() {
-    return [...document.querySelectorAll('div[id^="brand-"][role="button"]')];
+    // Bloom UI: role="radio". Older builds used role="button".
+    return [
+      ...document.querySelectorAll(
+        'div[id^="brand-"][role="radio"], div[id^="brand-"][role="button"]',
+      ),
+    ].filter((node) => isVisible(node) && node.id !== "empty-brand");
   }
 
   function getBrandLabel(node) {
@@ -923,12 +1134,22 @@
     );
   }
 
+  function findSoftBrandMatch(cells, brandName) {
+    const wanted = brandName.trim().toLowerCase();
+    return (
+      cells.find((node) => getBrandLabel(node).toLowerCase() === wanted) ||
+      cells.find((node) => getBrandLabel(node).toLowerCase().startsWith(wanted)) ||
+      cells.find((node) => getBrandLabel(node).toLowerCase().includes(wanted)) ||
+      null
+    );
+  }
+
   function findCustomBrandOption(brandName) {
     const quoted = brandName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pattern = new RegExp(`^use\\s+"${quoted}"\\s+as\\s+brand$`, "i");
 
     for (const node of document.querySelectorAll(
-      '[role="button"], .web_ui__Cell__clickable',
+      '[role="button"], [role="radio"], .web_ui__Cell__clickable',
     )) {
       const text = (node.textContent || "").replace(/\s+/g, " ").trim();
       if (pattern.test(text)) {
@@ -946,18 +1167,43 @@
     return null;
   }
 
+  async function waitForBrandSearchInput(timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      for (const selector of BRAND_SEARCH_SELECTORS) {
+        const input = document.querySelector(selector);
+        if (input && isVisible(input)) {
+          return input;
+        }
+      }
+      await sleep(150);
+    }
+    return null;
+  }
+
   async function waitForBrandResults(brandName, timeoutMs = 8000) {
     const deadline = Date.now() + timeoutMs;
+    const wanted = brandName.trim().toLowerCase();
 
     while (Date.now() < deadline) {
       const cells = getBrandCells();
       const custom = findCustomBrandOption(brandName);
-      if (cells.length > 0 || custom) {
-        // Let async search results settle before choosing the top option.
+      const match = findSoftBrandMatch(cells, brandName);
+      // Prefer a filtered/matching result over the default Popular list.
+      if (match || custom) {
         await sleep(200);
         return {
           cells: getBrandCells(),
           custom: findCustomBrandOption(brandName),
+          match: findSoftBrandMatch(getBrandCells(), brandName),
+        };
+      }
+      if (cells.length > 0 && cells.some((node) => getBrandLabel(node).toLowerCase().includes(wanted))) {
+        await sleep(200);
+        return {
+          cells: getBrandCells(),
+          custom: findCustomBrandOption(brandName),
+          match: findSoftBrandMatch(getBrandCells(), brandName),
         };
       }
       await sleep(150);
@@ -966,122 +1212,378 @@
     return {
       cells: getBrandCells(),
       custom: findCustomBrandOption(brandName),
+      match: findSoftBrandMatch(getBrandCells(), brandName),
     };
   }
 
   function resolveBrandSelection(cells, custom, brandName) {
-    const exact = findExactBrandMatch(cells, brandName);
-    if (exact) {
-      return exact;
-    }
-    if (cells.length > 0) {
-      return cells[0];
+    const soft = findSoftBrandMatch(cells, brandName);
+    if (soft) {
+      return soft;
     }
     if (custom) {
       return custom;
     }
+    // Only fall back to first Popular result when the search clearly returned
+    // something that includes the brand name.
+    const wanted = brandName.trim().toLowerCase();
+    const related = cells.find((node) =>
+      getBrandLabel(node).toLowerCase().includes(wanted),
+    );
+    return related || null;
+  }
+
+  const BRAND_FIELD_SELECTORS = [
+    '[data-testid="brand-select-dropdown-input"]',
+    "input#brand",
+  ];
+
+  // Vinted's newer dropdowns open a popup menu (often rendered at the end of
+  // <body>), not a panel under the field.
+  function openMenuElements() {
+    return [
+      ...document.querySelectorAll(
+        '[role="menu"], [role="listbox"], [role="dialog"], [data-radix-popper-content-wrapper]',
+      ),
+    ].filter((node) => isVisible(node));
+  }
+
+  function logOpenMenus(fieldLabel) {
+    const html = openMenuElements()
+      .map((node) => node.outerHTML)
+      .join("\n\n");
+    console.warn(
+      `[Listing Helper] ${fieldLabel} menu HTML (send this if ${fieldLabel} fails):\n` +
+        (html.slice(0, 30000) || "(no open menu found)"),
+    );
+  }
+
+  function menuForButton(button) {
+    const controls = button.getAttribute("aria-controls");
+    const byId = controls ? document.getElementById(controls) : null;
+    if (byId && isVisible(byId)) {
+      return byId;
+    }
+    const menus = openMenuElements();
+    return (
+      menus.find((menu) =>
+        menu.querySelector('input, [role="menuitem"], [role="menuitemradio"], [role="option"]'),
+      ) ||
+      menus[0] ||
+      null
+    );
+  }
+
+  async function waitForMenuOpen(button, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const expanded =
+        button.getAttribute("aria-expanded") === "true" ||
+        button.getAttribute("data-state") === "open";
+      const menu = menuForButton(button);
+      if (expanded && menu) {
+        return menu;
+      }
+      await sleep(150);
+    }
     return null;
   }
 
-  async function selectBrand(brandName) {
-    await openFieldByLabel(
-      "Brand",
-      ['input[data-testid="brand-select-dropdown-input"]', "input#brand"],
-      [
-        '[data-testid="brand-select-dropdown-content"]',
-        "#brand-search-input",
-        '[data-testid="brand-search--input"]',
-      ],
-    );
-
-    const searchInput = await waitFor([
-      "#brand-search-input",
-      '[data-testid="brand-search--input"]',
-    ]);
-
-    setNativeValue(searchInput, brandName, { keepFocus: true });
-
-    const { cells, custom } = await waitForBrandResults(brandName);
-    const brandCell = resolveBrandSelection(cells, custom, brandName);
-
-    if (!brandCell) {
-      throw new Error(`Brand "${brandName}" was not found in the dropdown.`);
-    }
-
-    await clickElement(brandCell);
+  function menuOptionText(node) {
+    return (node.getAttribute("aria-label") || node.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
-  async function selectSize(sizeLabel, sizeKind = "tops") {
+  function menuOptions(menu, exclude) {
+    const nodes = [
+      ...menu.querySelectorAll(
+        '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="button"], li',
+      ),
+    ].filter(
+      (node) =>
+        isVisible(node) &&
+        menuOptionText(node) &&
+        (!exclude || (node !== exclude && !node.contains(exclude))),
+    );
+    // Keep the innermost match when an <li> wraps a clickable item.
+    return nodes.filter((node) => !nodes.some((other) => other !== node && node.contains(other)));
+  }
+
+  function pickBrandOption(options, brandName) {
+    const wanted = brandName.toLowerCase();
+    return (
+      options.find((node) => menuOptionText(node).toLowerCase() === wanted) ||
+      options.find((node) => menuOptionText(node).toLowerCase().startsWith(wanted)) ||
+      options.find((node) => {
+        const text = menuOptionText(node).toLowerCase();
+        return /\buse\b/.test(text) && text.includes(wanted);
+      }) ||
+      options[0] ||
+      null
+    );
+  }
+
+  async function selectBrand(brandName) {
+    const button = await waitForFieldInput("Brand", BRAND_FIELD_SELECTORS, 10000);
+    const current = fieldDisplayValue(button);
+    if (current && !/^select/i.test(current)) {
+      console.log(`[Listing Helper] Vinted brand already set: ${current}`);
+      return current;
+    }
+
+    const wanted = String(brandName || "").trim();
+    if (!wanted) {
+      console.warn("[Listing Helper] No brand on this draft; leaving Vinted Brand empty.");
+      return "";
+    }
+
+    await trustedClick(button).catch(() => clickElement(button));
+
+    // Bloom brand sheet: search is #brand-search-input (not always inside the
+    // aria-controls menu node the older dropdown path expected).
+    const search =
+      (await waitForBrandSearchInput(6000)) ||
+      (() => {
+        const menu = menuForButton(button);
+        return menu?.querySelector(
+          'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])',
+        );
+      })();
+
+    if (!search) {
+      logOpenMenus("Brand");
+      throw new Error(
+        "Vinted brand menu opened but the Search brands field was not found.",
+      );
+    }
+
+    await trustedClick(search).catch(() => {
+      search.focus();
+      clickElement(search);
+    });
+    await sleep(120);
+    await trustedType(wanted, { clear: true });
+    console.log(`[Listing Helper] Searching Vinted brands for "${wanted}"`);
+
+    const { cells, custom, match } = await waitForBrandResults(wanted, 8000);
+    let pick = match || resolveBrandSelection(cells, custom, wanted);
+
+    // Fallback: older popup menus that use menuitem roles instead of brand-*.
+    if (!pick) {
+      const menu = menuForButton(button);
+      if (menu) {
+        pick = pickBrandOption(menuOptions(menu, search), wanted);
+        if (
+          pick &&
+          !menuOptionText(pick).toLowerCase().includes(wanted.toLowerCase())
+        ) {
+          pick = null;
+        }
+      }
+    }
+
+    if (!pick) {
+      logOpenMenus("Brand");
+      throw new Error(`Brand "${wanted}" was not found in Vinted's brand menu.`);
+    }
+
+    const pickedText = getBrandLabel(pick) || menuOptionText(pick);
+    await trustedClick(pick).catch(() => clickElement(pick));
+
+    const commitDeadline = Date.now() + 3000;
+    while (Date.now() < commitDeadline) {
+      const value = fieldDisplayValue(button);
+      if (value && !/^select/i.test(value)) {
+        console.log(`[Listing Helper] Vinted brand set: ${value}`);
+        return value;
+      }
+      await sleep(150);
+    }
+
+    logOpenMenus("Brand");
+    console.warn(
+      `[Listing Helper] Clicked brand "${pickedText}", but the Brand field still shows "${fieldDisplayValue(button)}".`,
+    );
+    return "";
+  }
+
+  async function selectSize(sizeLabel, sizeKind = "tops", gender = "") {
     const normalizedSize =
       VintedMap?.normalizeSizeLabel(sizeLabel, sizeKind) || sizeLabel;
 
     await openFieldByLabel(
       "Size",
-      ['input[data-testid="size-select-dropdown-input"]', "input#size"],
+      SIZE_FIELD_SELECTORS,
       ['[data-testid="category-size-single-grid-content"]'],
     );
 
-    const sizeOption = await waitForSizeOption(normalizedSize, sizeKind);
+    const sizeOption = await waitForSizeOption(
+      normalizedSize,
+      sizeKind,
+      gender,
+      sizeLabel,
+    );
     await clickElement(sizeOption);
   }
 
-  async function waitForSizeOption(sizeLabel, sizeKind, timeoutMs = 8000) {
-    const sectionLabel = VintedMap?.getSizeSectionLabel(sizeKind) || "Men's sizes";
+  function sizeSectionGender(text) {
+    if (/^\s*women/i.test(text)) {
+      return "women";
+    }
+    if (/^\s*men/i.test(text)) {
+      return "men";
+    }
+    return null;
+  }
+
+  function sizeSectionMatchesKind(text, sizeKind) {
+    if (sizeKind === "shoes") {
+      return /shoe/i.test(text);
+    }
+    if (sizeKind === "pants") {
+      return /pant|trouser|jean|waist|bottom/i.test(text);
+    }
+    return !/shoe|pant|trouser|jean|waist|bottom/i.test(text);
+  }
+
+  function getSizeSections() {
+    const container = document.querySelector(
+      '[data-testid="category-size-single-grid-content"]',
+    );
+    if (!container) {
+      return { container: null, sections: [] };
+    }
+    const sections = [...container.querySelectorAll(".web_ui__Label__label")]
+      .map((node) => ({
+        // Heading only ("Women's items"), not the "Size guide" suffix button.
+        text: (
+          node.querySelector(".web_ui__Label__content")?.textContent ||
+          node.textContent ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim(),
+        root: node.parentElement,
+      }))
+      .filter((section) => section.text && section.root);
+    return { container, sections };
+  }
+
+  function normalizeSizeText(value) {
+    return String(value || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  // Women's options read "M / US 8-10"; men's are often just "M".
+  function sizeOptionMatches(ariaLabel, wanted, { exact }) {
+    const label = normalizeSizeText(ariaLabel);
+    const target = normalizeSizeText(wanted);
+    if (!label || !target) {
+      return false;
+    }
+    if (label === target) {
+      return true;
+    }
+    if (exact) {
+      return false;
+    }
+
+    const parts = label.split("/").map((part) => part.trim());
+    if (parts.includes(target)) {
+      return true;
+    }
+
+    const number = target.replace(/^us\s*/, "");
+    if (!/^\d+(\.\d+)?$/.test(number)) {
+      return false;
+    }
+    const wantedNumber = Number(number);
+    return parts.some((part) => {
+      const match = part.match(/^(?:us\s*)?(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?$/);
+      if (!match) {
+        return false;
+      }
+      const low = Number(match[1]);
+      const high = match[2] ? Number(match[2]) : low;
+      return wantedNumber >= low && wantedNumber <= high;
+    });
+  }
+
+  function findSizeInRoot(root, labels, { exact }) {
+    const options = [...root.querySelectorAll('[role="checkbox"][aria-label]')];
+    for (const label of labels) {
+      const option = options.find((node) =>
+        sizeOptionMatches(node.getAttribute("aria-label"), label, { exact }),
+      );
+      if (option) {
+        return option;
+      }
+    }
+    return null;
+  }
+
+  async function waitForSizeOption(sizeLabel, sizeKind, gender, rawSize, timeoutMs = 8000) {
+    const wanted = VintedMap?.isWomen(gender) ? "women" : "men";
     const deadline = Date.now() + timeoutMs;
     const labelsToTry = [sizeLabel];
-
     if (sizeKind === "pants" && /^W\d/.test(sizeLabel)) {
       labelsToTry.push(sizeLabel.slice(1));
     }
+    const rawTrimmed = String(rawSize || "").trim();
+    if (rawTrimmed && !labelsToTry.includes(rawTrimmed)) {
+      labelsToTry.push(rawTrimmed);
+    }
+
+    let seenLabels = [];
+    let warned = false;
 
     while (Date.now() < deadline) {
-      for (const label of labelsToTry) {
-        const option = findSizeOptionInSection(label, sectionLabel);
-        if (option) {
-          return option;
-        }
-      }
+      const { container, sections } = getSizeSections();
+      seenLabels = sections.map((section) => section.text);
 
-      const fallback = findSizeOptionInSection(sizeLabel);
-      if (fallback) {
-        return fallback;
+      if (container) {
+        // Same gender + same kind first, then same gender, then whatever
+        // sections Vinted shows (its suggested category decides the gender).
+        const sameGender = sections.filter(
+          (section) => sizeSectionGender(section.text) === wanted,
+        );
+        const ordered = [
+          ...sameGender.filter((s) => sizeSectionMatchesKind(s.text, sizeKind)),
+          ...sameGender.filter((s) => !sizeSectionMatchesKind(s.text, sizeKind)),
+          ...sections.filter((s) => sizeSectionGender(s.text) !== wanted),
+        ];
+
+        for (const exact of [true, false]) {
+          for (const section of ordered) {
+            const option = findSizeInRoot(section.root, labelsToTry, { exact });
+            if (option) {
+              const found = sizeSectionGender(section.text);
+              if (found && found !== wanted && !warned) {
+                warned = true;
+                console.warn(
+                  `[Listing Helper] Form says ${wanted}'s, but Vinted's category shows "${section.text}". Using that section.`,
+                );
+              }
+              return option;
+            }
+          }
+
+          const anywhere = findSizeInRoot(container, labelsToTry, { exact });
+          if (anywhere) {
+            return anywhere;
+          }
+        }
       }
 
       await sleep(100);
     }
 
     throw new Error(
-      `Size "${sizeLabel}" was not found in the ${sectionLabel} grid.`,
+      `Size "${sizeLabel}" was not found on Vinted. Sections shown: ${seenLabels.join(", ") || "none"}.`,
     );
-  }
-
-  function findSizeOptionInSection(sizeLabel, sectionLabel = null) {
-    const container = document.querySelector(
-      '[data-testid="category-size-single-grid-content"]',
-    );
-    if (!container) {
-      return null;
-    }
-
-    const sections = [...container.querySelectorAll(".web_ui__Label__label")];
-    const scopedRoots = sectionLabel
-      ? sections
-          .filter((section) =>
-            section.textContent.includes(sectionLabel),
-          )
-          .map((section) => section.parentElement)
-      : [container];
-
-    for (const root of scopedRoots.length ? scopedRoots : [container]) {
-      const option = root.querySelector(
-        `[role="checkbox"][aria-label="${sizeLabel}"]`,
-      );
-      if (option) {
-        return option;
-      }
-    }
-
-    return null;
   }
 
   function resolveListingCategory(listing) {
@@ -1093,25 +1595,30 @@
       throw new Error("Listing is missing categoryPath or category/subcategory.");
     }
 
-    const categoryPath = VintedMap.getCategoryPath(
-      listing.category,
-      listing.subcategory,
-      listing.types,
-      listing.fits,
-    );
-    if (!categoryPath) {
-      throw new Error(
-        `No Vinted category map for ${listing.category} / ${listing.subcategory}.`,
-      );
+    // The backup paths are men's catalog only; women's rely on Suggested.
+    if (VintedMap.isWomen(listing.gender)) {
+      return null;
     }
-    return categoryPath;
+
+    return (
+      VintedMap.getCategoryPath(
+        listing.category,
+        listing.subcategory,
+        listing.types,
+        listing.fits,
+      ) || null
+    );
   }
 
   async function selectCondition(conditionTestId) {
     await openFieldByLabel(
       "Condition",
-      ['input[data-testid="condition-select-dropdown-input"]', "input#condition"],
-      ['[data-testid="condition-select-dropdown-content"]', `[data-testid="${conditionTestId}"]`],
+      CONDITION_FIELD_SELECTORS,
+      [
+        '[data-testid="category-condition-single-list-content"]',
+        '[data-testid="condition-select-dropdown-content"]',
+        `[data-testid="${conditionTestId}"]`,
+      ],
     );
 
     await clickTestId(conditionTestId);
@@ -1162,8 +1669,24 @@
     }
   }
 
+  // Vinted's newer dropdowns are buttons with a "...--value" span inside,
+  // older ones are readonly inputs.
+  function fieldDisplayValue(field) {
+    if (!field) {
+      return "";
+    }
+    const raw =
+      field instanceof HTMLInputElement
+        ? field.value
+        : field.querySelector('[data-testid$="--value"]')?.textContent ??
+          field.querySelector("input")?.value ??
+          "";
+    return String(raw || "").replace(/\s+/g, " ").trim();
+  }
+
   function fieldShowsSelection(fieldInput, fieldLabel) {
-    const direct = String(fieldInput?.value || fieldInput?.getAttribute("value") || "").trim();
+    const direct =
+      fieldDisplayValue(fieldInput) || String(fieldInput?.getAttribute("value") || "").trim();
     if (direct && !/^select/i.test(direct)) {
       return true;
     }
@@ -1249,7 +1772,7 @@
   async function selectColors(colorTestIds) {
     await selectCheckboxOptions(
       "Color",
-      ['input[data-testid="color-select-dropdown-input"]', "input#color"],
+      COLOR_FIELD_SELECTORS,
       [
         '[data-testid="color-select-dropdown-content"]',
         '[data-testid="category-color-multi-list-content"]',
@@ -1261,7 +1784,7 @@
   async function selectMaterials(materialTestIds) {
     await selectCheckboxOptions(
       "Material",
-      ['input[data-testid="material-select-dropdown-input"]', "input#material"],
+      MATERIAL_FIELD_SELECTORS,
       [
         // Actual open panel from your HTML (not material-select-dropdown-content).
         '[data-testid="category-material-multi-list-content"]',
@@ -1283,12 +1806,20 @@
   // Only rendered for tops (t-shirts, hoodies, sweatshirts, etc.), so it's
   // skipped rather than failing when the fields aren't present.
   function normalizeMeasurementValue(value) {
-    // Form often has 24" / 24 in — Vinted wants a bare number.
+    // Form often has 24" / 23.5 in — Vinted measurement fields are whole inches.
+    // Round half up (23.5 -> 24), same rule for every field.
     const match = String(value || "")
       .trim()
       .replace(/,/g, "")
       .match(/\d+(?:\.\d+)?/);
-    return match ? match[0] : "";
+    if (!match) {
+      return "";
+    }
+    const number = Number(match[0]);
+    if (!Number.isFinite(number)) {
+      return "";
+    }
+    return String(Math.round(number));
   }
 
   async function fillMeasurements(measurements, timeoutMs = 8000) {
@@ -1593,6 +2124,7 @@
 
     const categoryResult = await selectCategory(resolveListingCategory(listing), {
       preferMapped: !photosOk,
+      label: `${listing.gender || "Male"} / ${listing.category} / ${listing.subcategory}`,
     });
     steps.push(
       typeof categoryResult === "string"
@@ -1600,16 +2132,13 @@
         : "category",
     );
 
-    // Brand is skipped for now — selection was unreliable, set it manually.
-    steps.push("brand (skipped)");
+    // Vinted only shows Size after a brand is chosen.
+    const brand = await selectBrand(listing.brand);
+    steps.push(brand ? `brand (${brand})` : "brand (none)");
 
     const sizeKind = VintedMap?.getSizeKind(listing.category) || "tops";
-    await selectSize(listing.size, sizeKind);
+    await selectSize(listing.size, sizeKind, listing.gender);
     steps.push("size");
-
-    if (listing.measurements && (await fillMeasurements(listing.measurements))) {
-      steps.push("measurements");
-    }
 
     if (listing.condition) {
       await selectCondition(listing.condition);
@@ -1619,6 +2148,10 @@
     if (listing.colors.length) {
       await selectColors(listing.colors);
       steps.push("color");
+    }
+
+    if (listing.measurements && (await fillMeasurements(listing.measurements))) {
+      steps.push("measurements");
     }
 
     if (listing.materials.length) {
@@ -1683,5 +2216,6 @@
     return false;
   });
 
-  window.__listingHelperVintedFullyInitialized = true;
+  window.__listingHelperVintedFullyInitialized = EXTENSION_VERSION;
+  console.log(`[Listing Helper] Vinted script ${EXTENSION_VERSION} ready.`);
 })();

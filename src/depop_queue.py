@@ -9,10 +9,15 @@ from collections import deque
 
 from src.depop_automation.csv_upload import adjusted_marketplace_price
 from src.depop_automation.description_writer import compose_listing_description
+from src.queue_store import load_queue, save_queue
 
 
-_queue: deque[dict] = deque()
+_queue: deque[dict] = deque(load_queue("depop"))
 _lock = threading.Lock()
+
+
+def _save_locked() -> None:
+    save_queue("depop", list(_queue))
 
 
 def _as_list(value) -> list[str]:
@@ -130,6 +135,7 @@ def enqueue_depop_draft(
     with _lock:
         _queue.append(payload)
         queued = len(_queue)
+        _save_locked()
     print(
         f"[Depop] Queued draft {payload['id'][:8]} "
         f"({payload['gender']} / {payload['category']} / {payload['subcategory']}); "
@@ -163,7 +169,16 @@ def complete(item_id: str) -> bool:
         if not _queue or _queue[0].get("id") != item_id:
             return False
         _queue.popleft()
+        _save_locked()
         return True
+
+
+def clear() -> int:
+    with _lock:
+        cleared = len(_queue)
+        _queue.clear()
+        _save_locked()
+        return cleared
 
 
 def count() -> int:

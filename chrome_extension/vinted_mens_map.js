@@ -184,14 +184,19 @@
     return raw.toUpperCase();
   }
 
-  function getSizeSectionLabel(sizeKind) {
+  function isWomen(gender) {
+    return /^(female|women|woman|womens|women's)$/i.test(String(gender || "").trim());
+  }
+
+  function getSizeSectionLabel(sizeKind, gender) {
+    const who = isWomen(gender) ? "Women's" : "Men's";
     if (sizeKind === "shoes") {
-      return "Men's shoes";
+      return `${who} shoes`;
     }
     if (sizeKind === "pants") {
-      return "Men's pants";
+      return `${who} pants`;
     }
-    return "Men's sizes";
+    return `${who} sizes`;
   }
 
   window.VintedMensMap = {
@@ -203,5 +208,6 @@
     getSizeKind,
     normalizeSizeLabel,
     getSizeSectionLabel,
+    isWomen,
   };
 })();

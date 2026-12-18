@@ -5,9 +5,11 @@
  * price → package size.
  */
 (function () {
-  // After an extension reload, old listeners die but the badge can remain in the
-  // DOM. Always (re)register a listener on each injection.
-  if (window.__listingHelperDepopFullyInitialized) {
+  // After an extension reload, old listeners die but the badge can remain.
+  // Re-init when the extension version changes so fixes take effect without
+  // a full page recreate.
+  const EXTENSION_VERSION = chrome.runtime.getManifest().version;
+  if (window.__listingHelperDepopFullyInitialized === EXTENSION_VERSION) {
     console.log("[Listing Helper] Depop script already initialized on", location.href);
     return;
   }
@@ -840,6 +842,39 @@
     return true;
   }
 
+  const DUPLICATE_SKU_PATTERN =
+    /already\s+(been\s+)?used|already\s+in\s+use|already\s+exists|duplicate|must\s+be\s+unique|not\s+unique/i;
+
+  function skuErrorText(input) {
+    const errorId = input.getAttribute("aria-errormessage");
+    const errorNode = errorId ? document.getElementById(errorId) : null;
+    const texts = [errorNode?.textContent || ""];
+
+    // Fall back to text near the SKU box in case the error isn't linked.
+    let node = input.parentElement;
+    for (let depth = 0; node && depth < 4; depth += 1) {
+      texts.push(node.textContent || "");
+      node = node.parentElement;
+    }
+
+    const match = texts
+      .map((text) => text.replace(/\s+/g, " ").trim())
+      .find((text) => DUPLICATE_SKU_PATTERN.test(text));
+    return match || "";
+  }
+
+  async function waitForDuplicateSkuError(input, timeoutMs = 2500) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const text = skuErrorText(input);
+      if (text) {
+        return text;
+      }
+      await sleep(200);
+    }
+    return "";
+  }
+
   async function fillSku(sku) {
     if (!sku) {
       return false;
@@ -848,56 +883,161 @@
       ['input[data-testid="SKU__input"]', "#SKU__input", 'input[name="sku"]'],
       8000,
     );
-    setNativeValue(input, sku);
-    return true;
+
+    let value = String(sku).trim();
+    setNativeValue(input, value);
+
+    // Depop flags reused SKUs under the box; prefix "1" until it's accepted.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const error = await waitForDuplicateSkuError(input);
+      if (!error) {
+        break;
+      }
+      const next = `1${value}`;
+      console.warn(
+        `[Listing Helper] Depop says SKU "${value}" is already used; trying "${next}".`,
+      );
+      value = next;
+      setNativeValue(input, value);
+
+      // Let the old warning clear first so it isn't mistaken for a new one.
+      const clearDeadline = Date.now() + 3000;
+      while (Date.now() < clearDeadline && skuErrorText(input)) {
+        await sleep(200);
+      }
+    }
+
+    if (skuErrorText(input)) {
+      console.warn(
+        `[Listing Helper] Depop still flags SKU "${input.value}" as used. Check it before posting.`,
+      );
+    }
+    return input.value || value;
   }
 
-  async function selectShippingUspsSmall() {
-    await pressEscape();
-    const radio = await waitFor(["#usps__shipping"]);
-    radio.scrollIntoView({ block: "center", behavior: "instant" });
-    if (!radio.checked) {
-      const label = document.querySelector("#usps__shipping__label");
-      if (label) {
-        await clickElement(label);
-      } else {
-        await clickElement(radio);
+  const PACKAGE_SIZES = [
+    "Extra extra small",
+    "Extra small",
+    "Small",
+    "Medium",
+    "Large",
+    "Extra large",
+  ];
+
+  function packageSizeIndex(label) {
+    const wanted = String(label || "").trim().toLowerCase();
+    return PACKAGE_SIZES.findIndex((size) => size.toLowerCase() === wanted);
+  }
+
+  async function waitForAutofilledPackageSize(input, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (packageSizeIndex(input.value) >= 0) {
+        return String(input.value).trim();
       }
+      await sleep(250);
     }
+    return "";
+  }
+
+  async function openPackageSizeMenuOnce() {
+    const input = await waitFor(["#shippingMethods-input"]);
+    const toggle = document.querySelector("#shippingMethods-toggle-button");
+    (input || toggle).scrollIntoView({ block: "center", behavior: "instant" });
+    await sleep(80);
+
+    // Open once. ensureDropdownOpen closes/reopens until options hydrate —
+    // that looks like a double open on this menu, which already has options.
+    if (toggle?.getAttribute("aria-expanded") !== "true") {
+      await trustedClick(input || toggle).catch(() =>
+        pointerClick(input || toggle),
+      );
+    }
+
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const menu = document.querySelector("#shippingMethods-menu");
+      const options = menu
+        ? [...menu.querySelectorAll('li[role="option"]')].filter(
+            (node) => optionLabel(node).length > 0,
+          )
+        : [];
+      if (options.length > 0) {
+        return { input, menu, options };
+      }
+      await sleep(150);
+    }
+    throw new Error("Package size menu opened but showed no options.");
+  }
+
+  async function selectPackageSize(fallbackSize = "Small") {
+    await pressEscape();
+
+    // Older Depop builds had a USPS radio before the package dropdown.
+    const radio = document.querySelector("#usps__shipping");
+    if (radio && !radio.checked) {
+      radio.scrollIntoView({ block: "center", behavior: "instant" });
+      const label = document.querySelector("#usps__shipping__label");
+      await clickElement(label || radio);
+      await sleep(200);
+    }
+
+    const input = await waitFor(["#shippingMethods-input"]);
+
+    // Depop autofills a size from the photos and only offers one size up or
+    // down from it, so go one size below its guess.
+    const autofilled = await waitForAutofilledPackageSize(input);
+    const autofilledIndex = packageSizeIndex(autofilled);
+    const target =
+      autofilledIndex > 0
+        ? PACKAGE_SIZES[autofilledIndex - 1]
+        : autofilledIndex === 0
+          ? autofilled
+          : String(fallbackSize || "Small").trim();
+
+    if (autofilled) {
+      console.log(
+        `[Listing Helper] Depop autofilled package size "${autofilled}"; choosing "${target}".`,
+      );
+    } else {
+      console.log(
+        `[Listing Helper] No Depop package size autofill; choosing "${target}".`,
+      );
+    }
+
+    if (String(input.value || "").trim().toLowerCase() === target.toLowerCase()) {
+      return target;
+    }
+
+    // One open, one click — no retry loop. Retries were reopening the menu
+    // when Depop's input.value lagged behind the UI.
+    const { menu, options } = await openPackageSizeMenuOnce();
+    const option = options.find(
+      (node) => optionLabel(node).toLowerCase() === target.toLowerCase(),
+    );
+    if (!option) {
+      await pressEscape();
+      console.warn(
+        `[Listing Helper] Package size "${target}" not offered. Available: ${options
+          .map((node) => optionLabel(node))
+          .join(" | ") || "(none)"}`,
+      );
+      return input.value;
+    }
+
+    option.scrollIntoView({ block: "center", behavior: "instant" });
+    await sleep(80);
+    await trustedClick(option).catch(() => pointerClick(option));
+    await sleep(500);
+    await pressEscape();
     await sleep(200);
 
-    const packageInput = await waitFor(["#shippingMethods-input"]);
-    await typeSlowly(packageInput, "Small", 70);
-    await sleep(250);
-
-    const menu = document.querySelector("#shippingMethods-menu");
-    if (menu) {
-      const smallOption = [...menu.querySelectorAll('li[role="option"]')].find(
-        (node) => /small/i.test(optionLabel(node)),
-      );
-      if (smallOption) {
-        await clickElement(smallOption);
-      } else {
-        const first = menu.querySelector('li[role="option"]');
-        if (first) {
-          await clickElement(first);
-        }
-      }
-    } else {
-      packageInput.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "ArrowDown",
-          code: "ArrowDown",
-          bubbles: true,
-        }),
-      );
-      await sleep(60);
-      packageInput.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }),
+    if (String(input.value || "").trim().toLowerCase() !== target.toLowerCase()) {
+      console.warn(
+        `[Listing Helper] Package size may not have stuck (shows "${input.value}"), expected "${target}".`,
       );
     }
-
-    await pressEscape();
+    return input.value || target;
   }
 
   async function fillPrice(price) {
@@ -934,21 +1074,306 @@
     throw new Error("Timed out waiting for a blank Depop sell form.");
   }
 
-  async function waitForPhotoThumbnails(expectedCount, timeoutMs = 45000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const images = document.querySelectorAll(
-        '[class*="thumbnailContainer"] img, .styles_thumbnailContainer__AlsqX img',
+  function countDepopPhotoThumbnails() {
+    const roots = [
+      document.querySelector('[class*="thumbnailContainer"]'),
+      document.querySelector('[class*="ThumbnailContainer"]'),
+      document.querySelector('[data-testid*="upload"]'),
+      document.querySelector("#upload-input__input")?.closest("section, form, div"),
+    ].filter(Boolean);
+
+    const imgSelectors = [
+      'img[src^="blob:"]',
+      'img[src^="data:"]',
+      'img[src*="cloudfront"]',
+      'img[src*="depop"]',
+      "img",
+    ];
+
+    let best = 0;
+    for (const root of roots.length ? roots : [document]) {
+      for (const selector of imgSelectors) {
+        const count = root.querySelectorAll(selector).length;
+        if (count > best) {
+          best = count;
+        }
+      }
+    }
+
+    const tileButtons = document.querySelectorAll(
+      'button[aria-label*="Remove" i], button[aria-label*="Delete photo" i], button[aria-label*="Remove photo" i]',
+    ).length;
+    if (tileButtons > best) {
+      best = tileButtons;
+    }
+
+    return best;
+  }
+
+  function normalizeUiText(value) {
+    return String(value || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function isPhotoUploadFailText(text) {
+    const normalized = normalizeUiText(text);
+    return (
+      normalized.includes("photo upload fail") ||
+      normalized.includes("upload failed") ||
+      normalized.includes("failed to upload") ||
+      normalized.includes("upload fail")
+    );
+  }
+
+  function isRetryControl(node) {
+    if (!node) {
+      return false;
+    }
+    const label = normalizeUiText(
+      [node.textContent, node.getAttribute?.("aria-label"), node.getAttribute?.("title")]
+        .filter(Boolean)
+        .join(" "),
+    );
+    return label === "retry" || label.startsWith("retry ") || /\bretry\b/.test(label);
+  }
+
+  function photoUploadRoot() {
+    return (
+      document.querySelector('[class*="thumbnailContainer"]') ||
+      document.querySelector('[class*="ThumbnailContainer"]') ||
+      document.querySelector('[data-testid*="upload"]') ||
+      document.querySelector("#upload-input__input")?.closest("section, form, div") ||
+      document.body
+    );
+  }
+
+  function findPhotoRetryButtons() {
+    const root = photoUploadRoot();
+    const candidates = [...root.querySelectorAll("button, [role='button'], a")];
+    const retries = [];
+    for (const node of candidates) {
+      if (!isRetryControl(node)) {
+        continue;
+      }
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) {
+        continue;
+      }
+      retries.push(node);
+    }
+    return retries.filter((node, index, list) =>
+      list.every((other, otherIndex) => otherIndex === index || !node.contains(other)),
+    );
+  }
+
+  function countFailedPhotoTiles() {
+    const root = photoUploadRoot();
+    const failNodes = [...root.querySelectorAll("p, span, div, li, button")].filter(
+      (node) => {
+        const direct = normalizeUiText(
+          [...node.childNodes]
+            .filter((child) => child.nodeType === Node.TEXT_NODE)
+            .map((child) => child.textContent)
+            .join(" "),
+        );
+        if (direct && isPhotoUploadFailText(direct)) {
+          return true;
+        }
+        const text = normalizeUiText(node.textContent);
+        return text.length > 0 && text.length < 80 && isPhotoUploadFailText(text);
+      },
+    );
+    return Math.max(failNodes.length, findPhotoRetryButtons().length);
+  }
+
+  function countPhotoLoadingIndicators() {
+    const root = photoUploadRoot();
+    const selectors = [
+      '[class*="spinner" i]',
+      '[class*="Spinner"]',
+      '[class*="loading" i]',
+      '[class*="Loading"]',
+      '[class*="loader" i]',
+      '[class*="Loader"]',
+      '[class*="progress" i]',
+      '[class*="Progress"]',
+      '[aria-busy="true"]',
+      '[role="progressbar"]',
+      'svg[class*="spin" i]',
+      'img[alt*="loading" i]',
+    ];
+    let count = 0;
+    for (const selector of selectors) {
+      try {
+        count += root.querySelectorAll(selector).length;
+      } catch (_error) {
+        // ignore invalid selector variants
+      }
+    }
+
+    // Text fallbacks Depop sometimes shows on tiles.
+    const loadingText = [...root.querySelectorAll("p, span, div")].filter((node) => {
+      const text = normalizeUiText(node.textContent);
+      return (
+        text.length > 0 &&
+        text.length < 40 &&
+        (text === "loading" ||
+          text === "uploading" ||
+          text.includes("uploading") ||
+          text.includes("processing"))
       );
-      if (images.length >= Math.min(expectedCount, 1)) {
-        await sleep(2000);
-        return images.length;
+    }).length;
+
+    return count + loadingText;
+  }
+
+  function photosLookReady(expectedCount) {
+    const need = Math.max(1, Math.min(expectedCount || 1, 8));
+    const thumbs = countDepopPhotoThumbnails();
+    const fails = countFailedPhotoTiles();
+    const loading = countPhotoLoadingIndicators();
+    const retries = findPhotoRetryButtons().length;
+    return {
+      ready: thumbs >= need && fails === 0 && loading === 0 && retries === 0,
+      thumbs,
+      fails,
+      loading,
+      retries,
+      need,
+    };
+  }
+
+  async function clickPhotoRetryButtons() {
+    const retries = findPhotoRetryButtons();
+    if (!retries.length) {
+      return 0;
+    }
+    for (const button of retries) {
+      try {
+        await trustedClick(button);
+      } catch (_error) {
+        await pointerClick(button);
+      }
+      await sleep(250);
+    }
+    return retries.length;
+  }
+
+  async function clearDepopPhotoTiles() {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const removes = [
+        ...document.querySelectorAll(
+          'button[aria-label*="Remove" i], button[aria-label*="Delete photo" i], button[aria-label*="Remove photo" i]',
+        ),
+      ].filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      if (!removes.length) {
+        return;
+      }
+      try {
+        await trustedClick(removes[0]);
+      } catch (_error) {
+        await pointerClick(removes[0]);
+      }
+      await sleep(350);
+    }
+  }
+
+  async function waitForPhotoThumbnails(expectedCount, timeoutMs = 20000) {
+    const need = Math.max(1, Math.min(expectedCount, 8));
+    const deadline = Date.now() + timeoutMs;
+    let lastCount = 0;
+    while (Date.now() < deadline) {
+      lastCount = countDepopPhotoThumbnails();
+      if (lastCount >= need) {
+        await sleep(800);
+        return lastCount;
+      }
+      if (lastCount >= 1 && Date.now() > deadline - 5000) {
+        await sleep(800);
+        return lastCount;
       }
       await sleep(300);
     }
+    if (lastCount >= 1) {
+      return lastCount;
+    }
     throw new Error(
-      "Photos were sent to the file input, but Depop never showed thumbnails.",
+      `Photos were sent to the file input, but Depop never showed thumbnails (saw ${lastCount}).`,
     );
+  }
+
+  /**
+   * Wait until photos finish uploading, or until they've been stuck for at least
+   * stuckAfterMs (default 1 minute). Clicks Depop "Retry" buttons if they appear.
+   */
+  async function waitForPhotosSettled(expectedCount, { stuckAfterMs = 60000 } = {}) {
+    const started = Date.now();
+    const deadline = started + stuckAfterMs + 15000; // small grace after the 1 min mark
+    let lastStatus = photosLookReady(expectedCount);
+
+    while (Date.now() < deadline) {
+      // Click Depop tile Retry if present (not the full re-upload retry).
+      const clicked = await clickPhotoRetryButtons();
+      if (clicked) {
+        await setPhotoStatus(
+          `Depop: clicked ${clicked} Retry button${clicked === 1 ? "" : "s"}…`,
+        );
+        await sleep(1200);
+      }
+
+      lastStatus = photosLookReady(expectedCount);
+      if (lastStatus.ready) {
+        await sleep(700);
+        lastStatus = photosLookReady(expectedCount);
+        if (lastStatus.ready) {
+          return { ok: true, ...lastStatus, waitedMs: Date.now() - started };
+        }
+      }
+
+      const elapsed = Date.now() - started;
+      const stillProblem =
+        lastStatus.loading > 0 || lastStatus.fails > 0 || lastStatus.retries > 0;
+      if (elapsed >= stuckAfterMs && stillProblem) {
+        return {
+          ok: false,
+          stuck: true,
+          ...lastStatus,
+          waitedMs: elapsed,
+        };
+      }
+
+      // No thumbnails at all after the stuck window → also treat as stuck.
+      if (elapsed >= stuckAfterMs && lastStatus.thumbs < lastStatus.need) {
+        return {
+          ok: false,
+          stuck: true,
+          ...lastStatus,
+          waitedMs: elapsed,
+        };
+      }
+
+      const seconds = Math.max(0, Math.ceil((stuckAfterMs - elapsed) / 1000));
+      if (stillProblem) {
+        await setPhotoStatus(
+          `Depop: waiting for uploads… ${lastStatus.loading || lastStatus.fails ? "loading/fail" : "settling"} (${seconds}s)`,
+        );
+      }
+      await sleep(500);
+    }
+
+    lastStatus = photosLookReady(expectedCount);
+    return {
+      ok: lastStatus.ready,
+      stuck: !lastStatus.ready,
+      ...lastStatus,
+      waitedMs: Date.now() - started,
+    };
   }
 
   async function setPhotoStatus(text, { done = false, error = false } = {}) {
@@ -962,6 +1387,18 @@
     } catch (_error) {
       // ignore
     }
+  }
+
+  async function injectDepopPhotos(listing) {
+    const response = await chrome.runtime.sendMessage({
+      type: "UPLOAD_DEPOP_PHOTOS",
+      listingId: listing.id,
+      photos: listing.photos,
+    });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Background photo upload failed.");
+    }
+    return response;
   }
 
   async function uploadPhotos(listing) {
@@ -982,26 +1419,63 @@
       'input[type="file"][accept*="image"]',
     ]);
 
-    await setPhotoStatus("Depop: starting photo upload…");
-    const response = await chrome.runtime.sendMessage({
-      type: "UPLOAD_DEPOP_PHOTOS",
-      listingId: listing.id,
-      photos,
-    });
-    if (!response?.ok) {
-      await setPhotoStatus("Depop: photo upload failed", { error: true });
-      throw new Error(response?.error || "Background photo upload failed.");
-    }
-    console.log("[Listing Helper] Injected photos into Depop:", response);
+    // Attempt 0 = first upload, attempt 1 = one full retry after stuck/fail.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        if (attempt === 0) {
+          await setPhotoStatus("Depop: starting photo upload…");
+        } else {
+          await setPhotoStatus("Depop: photos stuck — retrying upload once…");
+          console.warn("[Listing Helper] Depop photos stuck; clearing and retrying once.");
+          await clearDepopPhotoTiles();
+          await sleep(600);
+        }
 
+        const response = await injectDepopPhotos(listing);
+        console.log("[Listing Helper] Injected photos into Depop:", response);
+
+        await setPhotoStatus(
+          `Depop: waiting for thumbnails (${photos.length} photo${photos.length === 1 ? "" : "s"})…`,
+        );
+        await waitForPhotoThumbnails(photos.length);
+
+        await setPhotoStatus(
+          "Depop: waiting up to 1 min for uploads to finish…",
+        );
+        const settled = await waitForPhotosSettled(photos.length, {
+          stuckAfterMs: 60000,
+        });
+
+        if (settled.ok) {
+          await setPhotoStatus(`Depop: ${photos.length} photos ready`);
+          await sleep(800);
+          await setPhotoStatus("", { done: true });
+          return true;
+        }
+
+        console.warn("[Listing Helper] Depop photos still stuck/failed:", settled);
+        if (attempt === 0) {
+          continue;
+        }
+      } catch (error) {
+        console.warn(`[Listing Helper] Depop photo attempt ${attempt + 1} failed:`, error);
+        if (attempt === 0) {
+          continue;
+        }
+      }
+    }
+
+    // After one retry, skip photos and let the rest of the listing fill.
     await setPhotoStatus(
-      `Depop: waiting for thumbnails (${photos.length} photo${photos.length === 1 ? "" : "s"})…`,
+      "Depop: photos still stuck — continuing without photos",
+      { error: true },
     );
-    await waitForPhotoThumbnails(photos.length);
-    await setPhotoStatus(`Depop: ${photos.length} photos ready`);
-    await sleep(800);
+    console.warn(
+      "[Listing Helper] Skipping Depop photos after 1 retry; filling remaining fields.",
+    );
+    await sleep(1200);
     await setPhotoStatus("", { done: true });
-    return true;
+    return false;
   }
 
   async function fillDepopListing(rawListing = {}) {
@@ -1016,8 +1490,11 @@
     const steps = [];
 
     // Photos first — Depop uses them for parcel-size suggestions.
+    // If uploads stay stuck after one retry, continue without photos.
     if (await uploadPhotos(listing)) {
       steps.push(`photos (${listing.photos.length})`);
+    } else if ((listing.photos || []).length) {
+      steps.push("photos skipped (stuck)");
     }
 
     await fillDescription(listing.description);
@@ -1084,8 +1561,8 @@
     }
 
     if (listing.sku) {
-      await fillSku(listing.sku);
-      steps.push("sku");
+      const sku = await fillSku(listing.sku);
+      steps.push(`sku (${sku})`);
     }
 
     if (listing.colors?.length) {
@@ -1113,8 +1590,8 @@
       steps.push("price");
     }
 
-    await selectShippingUspsSmall();
-    steps.push("package size (USPS Small)");
+    const packageSize = await selectPackageSize(listing.packageSize || "Small");
+    steps.push(`package size (${packageSize || "unset"})`);
 
     await sleep(400);
     await clickSaveDraft();
@@ -1167,5 +1644,5 @@
     return false;
   });
 
-  window.__listingHelperDepopFullyInitialized = true;
+  window.__listingHelperDepopFullyInitialized = EXTENSION_VERSION;
 })();

@@ -9,7 +9,58 @@ let vintedProcessingPromise = null;
 let depopProcessingPromise = null;
 let facebookProcessingPromise = null;
 
+const queueAbort = {
+  Depop: false,
+  Vinted: false,
+  Facebook: false,
+};
+
+const queueSkip = {
+  Depop: false,
+  Vinted: false,
+  Facebook: false,
+};
+
+/** Draft currently being filled, so Skip can drop that item and continue. */
+let currentJob = null;
+
+let queuesPaused = false;
+
+chrome.storage.local.get("queuesPaused").then((data) => {
+  queuesPaused = Boolean(data.queuesPaused);
+});
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function setQueuesPaused(paused) {
+  queuesPaused = Boolean(paused);
+  await chrome.storage.local.set({ queuesPaused });
+  return { ok: true, paused: queuesPaused };
+}
+
+async function waitWhilePaused(platform) {
+  while (queuesPaused && !queueSkip[platform]) {
+    if (queueAbort[platform]) {
+      throw new Error(`${platform} queue cleared.`);
+    }
+    await sleep(250);
+  }
+  if (queueAbort[platform]) {
+    throw new Error(`${platform} queue cleared.`);
+  }
+}
+
+async function sleepInterruptible(ms, platform) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await waitWhilePaused(platform);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    await sleep(Math.min(250, remaining));
+  }
+}
 
 async function fetchJson(baseUrl, path, options = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
@@ -50,6 +101,48 @@ async function waitForTabComplete(tabId, timeoutMs = 20000) {
 
     chrome.tabs.onUpdated.addListener(listener);
   });
+}
+
+async function reloadTab(tabId, timeoutMs = 20000) {
+  let sawLoading = false;
+  const reloaded = new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("Timed out waiting for the sell page to reload."));
+    }, timeoutMs);
+
+    function listener(updatedTabId, changeInfo) {
+      if (updatedTabId !== tabId) {
+        return;
+      }
+      if (changeInfo.status === "loading") {
+        sawLoading = true;
+      }
+      if (changeInfo.status === "complete" && sawLoading) {
+        clearTimeout(timeout);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    }
+
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+
+  await chrome.tabs.reload(tabId);
+  await reloaded;
+}
+
+async function openFreshCreatePage(tabId, createUrl) {
+  const tab = await chrome.tabs.get(tabId);
+  const onCreate =
+    tab.url?.startsWith(createUrl) || tab.url?.includes("/items/new");
+  if (onCreate) {
+    await reloadTab(tabId);
+  } else {
+    await chrome.tabs.update(tabId, { url: createUrl });
+    await waitForTabComplete(tabId);
+  }
+  await sleep(800);
 }
 
 function contentFilesForPlatform(platform) {
@@ -117,6 +210,22 @@ async function openCreatePage(tabId, createUrl) {
       `Facebook create form did not appear. Current tab: ${latest.url}`,
     );
   }
+
+  if (createUrl.includes("vinted.com")) {
+    const [{ result: formIsBlank } = {}] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const title = document.querySelector(
+          'input[data-testid="title--input"], input#title',
+        );
+        return !title || !String(title.value || "").trim();
+      },
+    });
+    if (!formIsBlank) {
+      await reloadTab(tabId);
+      await sleep(800);
+    }
+  }
 }
 
 async function ensureContentScript(tabId, platform) {
@@ -168,12 +277,18 @@ async function sendListing(tabId, listing, platform) {
 
   let lastError;
   for (let attempt = 0; attempt < 10; attempt += 1) {
+    if (queueSkip[platform]) {
+      throw new Error(`${platform} draft skipped.`);
+    }
     try {
       return await chrome.tabs.sendMessage(tabId, {
         type: "FILL_QUEUE_LISTING",
         listing,
       });
     } catch (error) {
+      if (queueSkip[platform]) {
+        throw new Error(`${platform} draft skipped.`);
+      }
       lastError = error;
       await sleep(300);
     }
@@ -192,6 +307,9 @@ async function processQueue({
   remainingKey,
   setProcessingPromise,
 }) {
+  queueAbort[platform] = false;
+  queueSkip[platform] = false;
+  await setQueuesPaused(false);
   await chrome.storage.local.set({
     [activeKey]: true,
     [errorKey]: "",
@@ -200,6 +318,8 @@ async function processQueue({
   let completed = 0;
   try {
     while (true) {
+      await waitWhilePaused(platform);
+
       const { item, queued } = await fetchJson(queueUrl, "/next");
       await chrome.storage.local.set({ [remainingKey]: queued });
 
@@ -207,12 +327,61 @@ async function processQueue({
         break;
       }
 
-      await openCreatePage(tabId, createUrl);
-      const result = await sendListing(tabId, item, platform);
-      if (!result?.ok) {
-        throw new Error(result?.error || `${platform} could not fill the listing.`);
+      currentJob = { platform, tabId, itemId: item.id, queueUrl };
+      let skipped = false;
+      try {
+        await waitWhilePaused(platform);
+        if (queueSkip[platform]) {
+          skipped = true;
+        } else {
+          await openCreatePage(tabId, createUrl);
+          if (queueSkip[platform]) {
+            skipped = true;
+          } else {
+            await waitWhilePaused(platform);
+            const result = await sendListing(tabId, item, platform);
+            if (queueSkip[platform]) {
+              skipped = true;
+            } else if (!result?.ok) {
+              throw new Error(result?.error || `${platform} could not fill the listing.`);
+            }
+          }
+        }
+      } catch (error) {
+        if (!queueSkip[platform]) {
+          currentJob = null;
+          throw error;
+        }
+        skipped = true;
       }
 
+      if (skipped) {
+        queueSkip[platform] = false;
+        currentJob = null;
+        try {
+          await fetchJson(queueUrl, "/complete", {
+            method: "POST",
+            body: JSON.stringify({ id: item.id }),
+          });
+        } catch (error) {
+          console.warn(`[Listing Helper] Could not drop skipped ${platform} draft:`, error);
+        }
+        await chrome.storage.local.set({
+          [errorKey]: "",
+          [remainingKey]: Math.max(0, queued - 1),
+        });
+        console.warn(`[Listing Helper] Skipped ${platform} draft ${item.id}.`);
+        try {
+          await chrome.tabs.update(tabId, { url: createUrl });
+          await waitForTabComplete(tabId);
+        } catch (_error) {
+          // The next loop opens the create page again.
+        }
+        continue;
+      }
+
+      currentJob = null;
+      await waitWhilePaused(platform);
       await fetchJson(queueUrl, "/complete", {
         method: "POST",
         body: JSON.stringify({ id: item.id }),
@@ -223,10 +392,14 @@ async function processQueue({
         [remainingKey]: Math.max(0, queued - 1),
       });
 
-      await sleep(1800);
-      await chrome.tabs.update(tabId, { url: createUrl });
-      await waitForTabComplete(tabId);
-      await sleep(600);
+      await sleepInterruptible(1800, platform);
+      if (platform === "Vinted") {
+        await openFreshCreatePage(tabId, createUrl);
+      } else {
+        await chrome.tabs.update(tabId, { url: createUrl });
+        await waitForTabComplete(tabId);
+      }
+      await sleepInterruptible(600, platform);
     }
 
     await chrome.storage.local.set({
@@ -242,8 +415,132 @@ async function processQueue({
     });
     throw error;
   } finally {
+    if (currentJob?.platform === platform) {
+      currentJob = null;
+    }
     setProcessingPromise(null);
   }
+}
+
+function queueRuntime(platform) {
+  if (platform === "Depop") {
+    return {
+      isRunning: () => Boolean(depopProcessingPromise),
+      setProcessingPromise: (value) => {
+        depopProcessingPromise = value;
+      },
+      queueUrl: DEPOP_QUEUE_URL,
+      createUrl: DEPOP_CREATE_URL,
+      activeKey: "depopQueueActive",
+      errorKey: "depopQueueError",
+      completedKey: "depopQueueCompleted",
+      remainingKey: "depopQueueRemaining",
+    };
+  }
+  if (platform === "Vinted") {
+    return {
+      isRunning: () => Boolean(vintedProcessingPromise),
+      setProcessingPromise: (value) => {
+        vintedProcessingPromise = value;
+      },
+      queueUrl: VINTED_QUEUE_URL,
+      createUrl: VINTED_CREATE_URL,
+      activeKey: "vintedQueueActive",
+      errorKey: "vintedQueueError",
+      completedKey: "vintedQueueCompleted",
+      remainingKey: "vintedQueueRemaining",
+    };
+  }
+  throw new Error(`Skip is not set up for ${platform}.`);
+}
+
+async function skipCurrentDraft(platform, tabId) {
+  const runtime = queueRuntime(platform);
+  const job =
+    currentJob?.platform === platform && currentJob.itemId ? currentJob : null;
+
+  if (runtime.isRunning() && job) {
+    queueSkip[platform] = true;
+    const jobTab = job.tabId || tabId;
+    if (jobTab) {
+      try {
+        await chrome.tabs.reload(jobTab);
+      } catch (error) {
+        console.warn("[Listing Helper] Reload during skip failed:", error);
+      }
+    }
+    return {
+      ok: true,
+      continued: true,
+      message: `Skipping the current ${platform} draft and continuing.`,
+    };
+  }
+
+  const { item } = await fetchJson(runtime.queueUrl, "/next");
+  if (!item?.id) {
+    return { ok: false, error: `${platform} queue is empty.` };
+  }
+  await fetchJson(runtime.queueUrl, "/complete", {
+    method: "POST",
+    body: JSON.stringify({ id: item.id }),
+  });
+
+  if (!runtime.isRunning() && tabId) {
+    const promise = processQueue({
+      tabId,
+      platform,
+      queueUrl: runtime.queueUrl,
+      createUrl: runtime.createUrl,
+      activeKey: runtime.activeKey,
+      errorKey: runtime.errorKey,
+      completedKey: runtime.completedKey,
+      remainingKey: runtime.remainingKey,
+      setProcessingPromise: runtime.setProcessingPromise,
+    });
+    runtime.setProcessingPromise(promise);
+    promise.catch(() => {});
+    return {
+      ok: true,
+      continued: true,
+      restarted: true,
+      message: `Skipped the stuck ${platform} draft. Starting the next one.`,
+    };
+  }
+
+  return {
+    ok: true,
+    continued: runtime.isRunning(),
+    message: `Skipped the current ${platform} draft.`,
+  };
+}
+
+async function clearAllQueues() {
+  queueAbort.Depop = true;
+  queueAbort.Vinted = true;
+  queueAbort.Facebook = true;
+  queueSkip.Depop = false;
+  queueSkip.Vinted = false;
+  queueSkip.Facebook = false;
+  currentJob = null;
+  await setQueuesPaused(false);
+
+  await chrome.storage.local.set({
+    depopQueueActive: false,
+    vintedQueueActive: false,
+    facebookQueueActive: false,
+    depopQueueError: "",
+    vintedQueueError: "",
+    facebookQueueError: "",
+    depopQueueRemaining: 0,
+    vintedQueueRemaining: 0,
+    facebookQueueRemaining: 0,
+  });
+
+  const cleared = await fetchJson("http://127.0.0.1:8765", "/queues/clear", {
+    method: "POST",
+    body: "{}",
+  });
+  return { ok: true, cleared: cleared?.cleared || cleared };
 }
 
 function arrayBufferToBase64(buffer) {
@@ -363,6 +660,62 @@ function withJpegExtension(filename) {
   return `${base || "photo"}.jpg`;
 }
 
+function countDepopThumbnailsInPage() {
+  const roots = [
+    document.querySelector('[class*="thumbnailContainer"]'),
+    document.querySelector('[class*="ThumbnailContainer"]'),
+    document.querySelector('[data-testid*="upload"]'),
+    document.querySelector("#upload-input__input")?.closest("section, form, div"),
+  ].filter(Boolean);
+
+  const imgSelectors = [
+    'img[src^="blob:"]',
+    'img[src^="data:"]',
+    'img[src*="cloudfront"]',
+    'img[src*="depop"]',
+    "img",
+  ];
+
+  let best = 0;
+  for (const root of roots.length ? roots : [document]) {
+    for (const selector of imgSelectors) {
+      const count = root.querySelectorAll(selector).length;
+      if (count > best) {
+        best = count;
+      }
+    }
+  }
+
+  const tileButtons = document.querySelectorAll(
+    'button[aria-label*="Remove" i], button[aria-label*="Delete photo" i], button[aria-label*="Remove photo" i]',
+  ).length;
+  if (tileButtons > best) {
+    best = tileButtons;
+  }
+
+  return best;
+}
+
+async function waitForDepopThumbnailCount(tabId, need, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastCount = 0;
+  while (Date.now() < deadline) {
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: countDepopThumbnailsInPage,
+    });
+    lastCount = Number(result) || 0;
+    if (lastCount >= need) {
+      return lastCount;
+    }
+    await sleep(400);
+  }
+  throw new Error(
+    `Depop did not show photo ${need} thumbnail in time (saw ${lastCount}).`,
+  );
+}
+
 async function injectPhotos({
   tabId,
   listingId,
@@ -372,11 +725,16 @@ async function injectPhotos({
   findInputAndAssign,
   platformLabel = "Listing",
   maxBytes = null,
+  // null/0 = assign all at once (Facebook/Vinted). 1 = one-by-one. 3–4 = sweet spot for Depop.
+  batchSize = null,
 }) {
   const paths = photoPaths || [];
   if (!paths.length) {
     throw new Error("No photo paths were provided.");
   }
+
+  const chunkSize =
+    batchSize && batchSize > 0 ? Math.max(1, Math.min(batchSize, paths.length)) : null;
 
   await setPhotoProgress(
     tabId,
@@ -393,6 +751,7 @@ async function injectPhotos({
       },
     });
 
+    let lastResult = null;
     for (let index = 0; index < paths.length; index += 1) {
       let filename =
         String(paths[index]).split(/[/\\]/).pop() || `photo-${index + 1}.jpg`;
@@ -419,13 +778,15 @@ async function injectPhotos({
               ? "image/webp"
               : "image/jpeg";
 
-      // Always enforce maxBytes for Vinted (server may already shrink; this is a safety net).
       if (maxBytes && buffer.byteLength > maxBytes) {
         await setPhotoProgress(
           tabId,
           `${platformLabel}: compressing ${index + 1} / ${paths.length}\n${filename} (${formatMb(buffer.byteLength)})`,
         );
-        const compressed = await compressImageIfNeeded(buffer, type, { maxBytes });
+        const compressed = await compressImageIfNeeded(buffer, type, {
+          maxBytes,
+          maxDimension: platformLabel === "Depop" ? 1600 : 2048,
+        });
         buffer = compressed.buffer;
         type = compressed.type;
         if (compressed.filenameSuffix) {
@@ -452,32 +813,54 @@ async function injectPhotos({
       );
 
       const base64 = arrayBufferToBase64(buffer);
-      const isLast = index === paths.length - 1;
-
-      if (isLast) {
-        await setPhotoProgress(
-          tabId,
-          `${platformLabel}: assigning ${paths.length} photo${paths.length === 1 ? "" : "s"} to the page…`,
-        );
-      }
+      const isEnd =
+        index === paths.length - 1 ||
+        (chunkSize != null && (index + 1) % chunkSize === 0);
+      // Batch/chunked modes only flush the file input at chunk boundaries.
+      const shouldFlush = chunkSize != null ? isEnd : index === paths.length - 1;
 
       const [{ result } = {}] = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
-        args: [filename, type, base64, isLast, paths.length, bufferKey],
+        args: [filename, type, base64, shouldFlush, paths.length, bufferKey],
         func: findInputAndAssign,
       });
 
       if (!result?.ok) {
         throw new Error(result?.error || `Failed while injecting photo ${index + 1}.`);
       }
-      if (isLast) {
+      lastResult = result;
+
+      if (chunkSize != null && shouldFlush) {
+        const needCount = index + 1;
         await setPhotoProgress(
           tabId,
-          `${platformLabel}: photos sent — waiting for thumbnails…`,
+          `${platformLabel}: waiting for thumbnails ${needCount} / ${paths.length}…`,
         );
-        return result;
+        await waitForDepopThumbnailCount(tabId, needCount, 35000);
+        await sleep(350);
       }
+    }
+
+    if (chunkSize != null) {
+      await setPhotoProgress(
+        tabId,
+        `${platformLabel}: ${paths.length} photos ready`,
+      );
+      return {
+        ok: true,
+        count: paths.length,
+        expected: paths.length,
+        batchSize: chunkSize,
+      };
+    }
+
+    if (lastResult) {
+      await setPhotoProgress(
+        tabId,
+        `${platformLabel}: photos sent — waiting for thumbnails…`,
+      );
+      return lastResult;
     }
 
     throw new Error("Photo injection finished without assigning files.");
@@ -541,23 +924,27 @@ async function setPhotoProgress(tabId, text, { done = false, error = false } = {
   }
 }
 
-function depopAssignFiles(name, mimeType, b64, last, total, bufferKey) {
+function depopAssignFiles(name, mimeType, b64, flush, total, bufferKey) {
+  // Buffer until flush=true (end of a chunk). Chunks of ~4 avoid Depop's
+  // 8-at-once CDN failures without the slowness of true one-by-one.
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   window[bufferKey] = window[bufferKey] || [];
-  window[bufferKey].push(new File([bytes], name, { type: mimeType }));
+  window[bufferKey].push(new File([bytes], name, { type: mimeType || "image/jpeg" }));
 
-  if (!last) {
+  if (!flush) {
     return { ok: true, buffered: window[bufferKey].length };
   }
 
   const input =
     document.querySelector("#upload-input__input") ||
     document.querySelector('[data-testid="upload-input__input"]') ||
-    document.querySelector('input[type="file"][accept*="image"]');
+    document.querySelector('input[type="file"][accept*="image"]') ||
+    document.querySelector('input[type="file"][multiple]') ||
+    document.querySelector('input[type="file"]');
   if (!input) {
     return { ok: false, error: "Upload input not found on the page." };
   }
@@ -566,30 +953,35 @@ function depopAssignFiles(name, mimeType, b64, last, total, bufferKey) {
   for (const file of window[bufferKey]) {
     transfer.items.add(file);
   }
+  const files = transfer.files;
   window[bufferKey] = [];
 
-  input.files = transfer.files;
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  input.dispatchEvent(new Event("change", { bubbles: true }));
+  try {
+    input.focus();
+  } catch (_error) {
+    // ignore
+  }
 
-  const container =
-    document.querySelector('[class*="thumbnailContainer"]') ||
-    input.closest("div");
-  if (container) {
-    for (const eventType of ["dragenter", "dragover", "drop"]) {
-      container.dispatchEvent(
-        new DragEvent(eventType, {
-          bubbles: true,
-          cancelable: true,
-          dataTransfer: transfer,
-        }),
-      );
+  try {
+    Object.defineProperty(input, "files", {
+      configurable: true,
+      get: () => files,
+    });
+  } catch (_error) {
+    try {
+      input.files = files;
+    } catch (__error) {
+      // ignore
     }
   }
 
+  // Change only — drop+change with the same transfer can duplicate tiles.
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+
   return {
     ok: true,
-    count: input.files?.length || 0,
+    count: files.length,
     expected: total,
   };
 }
@@ -861,6 +1253,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       bufferKey: "__listingHelperDepopFiles",
       findInputAndAssign: depopAssignFiles,
       platformLabel: "Depop",
+      // Cap size; send all photos in one assign (local files + compression).
+      maxBytes: 1.5 * 1024 * 1024,
+      batchSize: null,
     })
       .then((result) => sendResponse({ ok: true, ...result }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
@@ -1024,6 +1419,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       remainingKey: "facebookQueueRemaining",
       sendResponse,
     });
+  }
+
+  if (message?.type === "SKIP_CURRENT_DEPOP") {
+    skipCurrentDraft("Depop", message.tabId || sender.tab?.id)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === "SKIP_CURRENT_VINTED") {
+    skipCurrentDraft("Vinted", message.tabId || sender.tab?.id)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === "CLEAR_QUEUES") {
+    clearAllQueues()
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === "TOGGLE_PAUSE") {
+    setQueuesPaused(!queuesPaused)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === "GET_PAUSE_STATE") {
+    sendResponse({ ok: true, paused: queuesPaused });
+    return false;
   }
 
   return false;

@@ -26,9 +26,9 @@ def depop_photo_paths(photos: list[dict]) -> list[str]:
 
 
 def vinted_photo_paths(photos: list[dict]) -> list[str]:
-    """Return Vinted upload paths in reverse thumbnail/list order."""
+    """Return Vinted upload paths in form add/drop order."""
     paths = [str(photo["path"]) for photo in photos if photo.get("path")]
-    return list(reversed(paths[:VINTED_MAX_PHOTOS]))
+    return paths[:VINTED_MAX_PHOTOS]
 
 
 def next_depop_order(photos: list[dict]) -> int | None:

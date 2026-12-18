@@ -1,32 +1,33 @@
-const fillListingButton = document.getElementById("fill-listing");
-const fillTitleButton = document.getElementById("fill-title");
 const processDepopButton = document.getElementById("process-depop-queue");
 const processFacebookButton = document.getElementById("process-facebook-queue");
 const processVintedButton = document.getElementById("process-vinted-queue");
+const pauseQueuesButton = document.getElementById("pause-queues");
+const skipDepopButton = document.getElementById("skip-depop");
+const skipVintedButton = document.getElementById("skip-vinted");
+const clearQueuesButton = document.getElementById("clear-queues");
 const status = document.getElementById("status");
 
-async function sendToActiveTab(message) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) {
-    throw new Error("No active tab found.");
-  }
-  return chrome.tabs.sendMessage(tab.id, message);
-}
-
 function setBusy(isBusy, label) {
-  fillListingButton.disabled = isBusy;
-  fillTitleButton.disabled = isBusy;
   processDepopButton.disabled = isBusy;
   processFacebookButton.disabled = isBusy;
   processVintedButton.disabled = isBusy;
+  // Pause / clear stay available while a queue is running.
   if (label) {
     status.textContent = label;
   }
 }
 
-function formatPlatformStatus(name, data, activeKey, errorKey) {
+function updatePauseButton(paused) {
+  pauseQueuesButton.textContent = paused ? "Resume automation" : "Pause automation";
+  pauseQueuesButton.classList.toggle("resuming", Boolean(paused));
+}
+
+function formatPlatformStatus(name, data, activeKey, errorKey, paused) {
   if (!data?.ok) {
     return `${name}: queue server unavailable`;
+  }
+  if (data[activeKey] && paused) {
+    return `${name}: paused… ${data.queued} remaining`;
   }
   if (data[activeKey]) {
     return `${name}: processing… ${data.queued} remaining`;
@@ -39,25 +40,37 @@ function formatPlatformStatus(name, data, activeKey, errorKey) {
 
 async function refreshQueueStatus() {
   try {
-    const [depop, facebook, vinted] = await Promise.all([
+    const [depop, facebook, vinted, pauseState] = await Promise.all([
       chrome.runtime.sendMessage({ type: "GET_DEPOP_QUEUE_STATUS" }),
       chrome.runtime.sendMessage({ type: "GET_FACEBOOK_QUEUE_STATUS" }),
       chrome.runtime.sendMessage({ type: "GET_VINTED_QUEUE_STATUS" }),
+      chrome.runtime.sendMessage({ type: "GET_PAUSE_STATE" }),
     ]);
 
+    const paused = Boolean(pauseState?.paused);
+    updatePauseButton(paused);
+
     status.textContent = [
-      formatPlatformStatus("Depop", depop, "depopQueueActive", "depopQueueError"),
+      formatPlatformStatus(
+        "Depop",
+        depop,
+        "depopQueueActive",
+        "depopQueueError",
+        paused,
+      ),
       formatPlatformStatus(
         "Facebook",
         facebook,
         "facebookQueueActive",
         "facebookQueueError",
+        paused,
       ),
       formatPlatformStatus(
         "Vinted",
         vinted,
         "vintedQueueActive",
         "vintedQueueError",
+        paused,
       ),
     ].join("\n");
 
@@ -92,6 +105,7 @@ async function startQueue(messageType, label) {
     status.textContent = response.alreadyRunning
       ? `The ${label} is already running.`
       : `${label} started. You can close this popup.`;
+    updatePauseButton(false);
   } catch (error) {
     status.textContent = error.message;
     setBusy(false);
@@ -110,47 +124,65 @@ processVintedButton.addEventListener("click", () =>
   startQueue("START_VINTED_QUEUE", "Vinted queue"),
 );
 
-fillListingButton.addEventListener("click", async () => {
-  setBusy(true, "Filling test listing...");
-
+pauseQueuesButton.addEventListener("click", async () => {
   try {
-    const response = await sendToActiveTab({ type: "FILL_TEST_LISTING" });
-
+    const response = await chrome.runtime.sendMessage({ type: "TOGGLE_PAUSE" });
     if (!response?.ok) {
-      throw new Error(response?.error || "Could not fill the listing.");
+      throw new Error(response?.error || "Could not toggle pause.");
     }
-
-    status.textContent = `Filled: ${response.steps.join(", ")}`;
+    updatePauseButton(response.paused);
+    status.textContent = response.paused
+      ? "Paused — click Resume to continue from here."
+      : "Resumed — continuing automation.";
   } catch (error) {
-    status.textContent =
-      "Open or reload a Depop / Facebook / Vinted sell page, then try again.";
-    console.error("[Listing Helper]", error);
-  } finally {
-    setBusy(false);
+    status.textContent = error.message;
   }
+  await refreshQueueStatus();
 });
 
-fillTitleButton.addEventListener("click", async () => {
-  setBusy(true, "Filling title/description...");
-
+async function skipCurrentDraft(messageType, label) {
+  status.textContent = `Skipping the current ${label} draft…`;
   try {
-    const response = await sendToActiveTab({
-      type: "FILL_TEST_TITLE",
-      title: "test title",
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const response = await chrome.runtime.sendMessage({
+      type: messageType,
+      tabId: tab?.id,
     });
-
     if (!response?.ok) {
-      throw new Error(response?.error || "Could not fill the field.");
+      throw new Error(response?.error || `Could not skip the ${label} draft.`);
     }
-
-    status.textContent = `Filled: ${response.value}`;
+    status.textContent = response.message || `Skipped the current ${label} draft.`;
   } catch (error) {
-    status.textContent =
-      "Open or reload a Depop/Vinted sell page, then try again.";
-    console.error("[Listing Helper]", error);
-  } finally {
-    setBusy(false);
+    status.textContent = error.message;
   }
+  await refreshQueueStatus();
+}
+
+skipDepopButton.addEventListener("click", () =>
+  skipCurrentDraft("SKIP_CURRENT_DEPOP", "Depop"),
+);
+
+skipVintedButton.addEventListener("click", () =>
+  skipCurrentDraft("SKIP_CURRENT_VINTED", "Vinted"),
+);
+
+clearQueuesButton.addEventListener("click", async () => {
+  status.textContent = "Clearing queues…";
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "CLEAR_QUEUES" });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Could not clear queues.");
+    }
+    const cleared = response.cleared || {};
+    status.textContent =
+      `Queues cleared.\n` +
+      `Depop ${cleared.depop || 0}, Facebook ${cleared.facebook || 0}, Vinted ${cleared.vinted || 0}.`;
+    updatePauseButton(false);
+    setBusy(false);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+  await refreshQueueStatus();
 });
 
 refreshQueueStatus();
